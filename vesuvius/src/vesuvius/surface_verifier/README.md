@@ -67,6 +67,178 @@ window = DisplayWindow.from_values(result.values)     # reuse it for every compa
 * Normalize for display with one fixed `DisplayWindow` per comparison, never per
   image.
 
+## Flattening a window
+
+A segment's rows and columns are the flat layout of whichever tool wrote it (a
+tracer, `flatboi`). `flatten` computes a layout from a window's 3D points
+alone, so windows from any source are laid out by one rule.
+
+```python
+from vesuvius.surface_verifier.flatten import flatten, pixel_points, reflatten_patch
+
+patch = extract_patch(segment.surface, region, margin_cells=4)
+layout = flatten(patch.xyz, patch.valid)        # flat position of every vertex, in voxels
+points = pixel_points(patch, layout, origin=(80, 80), shape=(400, 400), method="direct")
+image = renderer.render_points(points.xyz, points.normals)   # (layers, 400, 400); NaN without a point
+even = reflatten_patch(patch, layout=layout)    # the layout as an ordinary patch, e.g. for the viewer
+```
+
+* `flatten` places the vertices so that flat distances match the 3D distances
+  between them as closely as a flat layout can (as-rigid-as-possible, solved to
+  convergence). Position and rotation are those of the incoming grid. Missing
+  vertices are left out; `layout.distortion` is infinite when triangles came out
+  folded over, which the solve does not prevent.
+* `left_out(xyz, valid, layout)` says why a window is not used as a clean
+  example, or `None`: `"mirrored triangle"` when the layout came out folded
+  over, `"jump"` when two neighbouring vertices are more than three times the
+  window's median neighbour distance apart (re-gridding can put the two sides
+  of a hole in the traced surface next to each other).
+* `pixel_points` gives every pixel of a flat image its 3D point and normal, in
+  one of two ways. `"direct"` finds the pixel's place among the patch's own
+  vertices and interpolates their points once. `"regrid"` first puts the patch
+  on an even grid of the layout and interpolates that, which is what rendering
+  `reflatten_patch`'s result gives. Both are supported; they agree to a fraction
+  of a voxel on smooth surface, and `"direct"` reaches further next to missing
+  vertices.
+* `Renderer.render_points` reads the CT at prepared points with the renderer's
+  own level, interpolation and offsets, so these images and `render`'s are read
+  identically.
+* The layout of a window depends on how much surface is flattened together:
+  cut every window to be compared or mixed by the same rule. `cut_window` is
+  that rule, and using it is optional:
+
+  ```python
+  from vesuvius.surface_verifier.flatten import cut_window, left_out
+
+  patch = patch_from_surface(segment.surface)
+  window = cut_window(patch, center=(300.3, 300.7), shape=(256, 256), step=1.0)   # centre as (row, col) in the grid
+  if left_out(window.patch.xyz, window.patch.valid, window.layout) is None:
+      points = pixel_points(window.patch, window.layout, origin=window.origin, shape=(256, 256))
+  ```
+
+  The window is sized by the image, in voxels along the surface (`shape * step`),
+  not by a number of vertices, so grids of any spacing flatten the same amount
+  of surface. It flattens the vertices the image shows and no more;
+  `margin=` (voxels, default 0) adds surface on every side. On real segments no
+  margin made the image's layout settle (it still moved by 0.6 voxel RMS between
+  margins of 320 and 640 voxels), so the default has none.
+
+## Samples and corruptions
+
+A `Sample` is one moment of a tracer's growth: a block of the vertex grid, which
+of its vertices are the **current segment** (already traced) and which are the
+**extension** (proposed). Vertices that are neither are not shown to the
+network. Every grid cell that exists only because of the extension is one
+**candidate**, with its own label: an extension of 40 cells is 40 candidates.
+`sample.py`, `corruptions.py` and `examples.py` use torch and need the `models`
+extra; the rest of the package does not.
+
+```python
+import torch
+from vesuvius.surface_verifier.corruptions import CannotApply, Hinge, OneOf, Shift, Stretch
+from vesuvius.surface_verifier.sample import draw_sample
+
+generator = torch.Generator().manual_seed(0)
+sample = draw_sample(block, generator)            # block: a MeshPatch around the image's centre
+sample.candidates()                               # (rows - 1, cols - 1): the cells that are candidates
+corrupt = OneOf((Hinge(), Shift(share=(0.3, 1.0), vary=0.5), Stretch()))
+try:
+    sample = corrupt(sample, generator)
+except CannotApply:
+    ...                                           # draw again
+sample.wrong                                      # (rows - 1, cols - 1): the candidates that are wrong
+```
+
+* **Extensions.** `extension_masks` puts the current segment on one side of a
+  border that crosses the block and the extension beyond it, on any of the four
+  sides. `width` is how many vertices deep the extension is, `ragged` how much
+  the border may step from one row or column to the next (0 is a straight
+  line), and `square` keeps one grid cell. On a ragged border some extension
+  vertices touch the current segment only at a corner. `draw_extension` draws
+  the three shapes (`square`, `ragged`, `strip`) equally often on a random side.
+  By default the block's middle vertex is at the border, in the current segment.
+* **A candidate is a cell, not a vertex.** The surface is made of grid cells
+  with four existing corners, and a vertex alone has no surface. The generator
+  never makes an extension vertex that completes no cell.
+* **Corruptions** move extension vertices and nothing else: no mask changes, so
+  the masks carry no information about the labels. Each measures a vertex from
+  its *base*, the nearest vertex of the current segment.
+  * `Hinge`: the extension leaves the sheet at an angle; a vertex `d` voxels from
+    its base moves `d * sin(angle)` off the sheet. The angle is raised where
+    needed so that the vertex that moves most moves at least `least` voxels.
+  * `Shift`: vertices move along their normal.
+  * `Stretch`: vertices slide along the surface, away from their base or towards
+    it; they stay on the sheet.
+  * `OneOf`: one of several, drawn with weights.
+  * `share=(low, high)` corrupts only a compact part of the extension, so one
+    sample holds right and wrong candidates. `vary` makes the amount differ
+    smoothly across the extension, from the drawn amount to `1 + vary` times it.
+* **Labels.** A candidate is wrong when a corruption changed its surface: a
+  moved vertex is one of its corners, or is next to one of them (the surface
+  inside a cell is interpolated from its corners and their neighbours). The
+  other candidates stay right. `wrong=False` on a corruption (for example
+  `Stretch(wrong=False)`) makes it an augmentation that sets no label.
+  `sample.recipe` lists every step with the values drawn.
+* **Randomness** comes only from the `torch.Generator` passed in: the same seed
+  gives the same sample.
+
+### Whole examples
+
+`examples.py` runs the chain for one training example:
+
+```python
+from vesuvius.surface_verifier import Renderer, RenderSettings, patch_from_surface
+from vesuvius.surface_verifier.examples import ExampleSettings, example_of, make_example
+
+patches = [patch_from_surface(segment.surface) for segment in segments]
+renderers = [Renderer(segment.volume, RenderSettings(offsets=offsets)) for segment in segments]
+example = make_example(patches, renderers, generator, ExampleSettings(cells=(12, 12), per_cell=20))
+example.image           # (layers, rows, cols) float32 CT, `fill` where there is no surface
+example.known           # (rows, cols): the pixel has a 3D point
+example.candidate       # (rows, cols): the pixel shows a candidate
+example.wrong           # (rows, cols): the pixel shows a wrong candidate
+example.cell            # (rows, cols): the number of the grid cell the pixel lies in, -1 without a point
+example.cell_known      # (cells rows, cells cols): the cell shown there has its pixels (False: a block of `fill`)
+example.cell_candidate  # (cells rows, cells cols): the cell shown there is a candidate
+example.cell_wrong      # (cells rows, cells cols): the cell shown there is a wrong candidate
+example.labels()        # {cell number: wrong?} for every candidate the image shows
+example.sample          # what it was made from, with its recipe and its labels per cell
+```
+
+* **Two ways of drawing the image** (`ExampleSettings.image`):
+  * `"cells"`, the default: the image is drawn on the grid itself
+    (`flatten.grid_points`). It shows `cells` grid cells, each as a block of
+    `per_cell` x `per_cell` pixels whatever the distances between its vertices,
+    so the candidates form a regular grid: cell `(a, b)` of the image is the
+    pixels `[a * per_cell : (a + 1) * per_cell, b * per_cell : (b + 1) * per_cell]`.
+    What follows the distance between vertices is the scale of the papyrus
+    inside a cell: 26 voxels between vertices drawn on 20 pixels is 1.3 voxels a
+    pixel. The default `per_cell` of 20 is the distance between the vertices of
+    the published segments, so a pixel is about a voxel there.
+  * `"scale"`: one pixel is `step` voxels of surface everywhere (`cut_window`,
+    `pixel_points`), and the image is `shape` pixels. A cell is then as many
+    pixels wide as its vertices are apart; `cell_known`, `cell_candidate` and
+    `cell_wrong` are None.
+
+* A place is drawn uniformly over the vertices of all segments; `draw_block`
+  takes the vertices around it (the cells shown and 4 vertices more each way;
+  1.5 times the image for `"scale"`).
+* `check` (on by default) leaves out the places that cannot be laid flat or hold
+  a jump (`flatten.left_out`), for both ways of drawing.
+* Whether the example is corrupted is drawn first (`corrupted_share`); a draw
+  that cannot be finished is drawn again with the same choice, so the share
+  holds. By default a corruption takes 30% to 100% of the extension and its
+  amount varies by half across it.
+* `augmentations` are applied to clean and corrupted examples alike. The default
+  is `Sometimes(Displace(), 0.5)`: every vertex moves by a smooth random field of
+  at most 1 voxel, in half of the examples.
+* `example_of(sample, renderer, settings)` is the second half on its own (window,
+  leave-out check, image, masks). A tracer's current segment and extension go
+  through it unchanged at inference.
+* The CT chunks must be on local disk for this to be fast (at about 250 x 250 pixels,
+  about 20 ms an example for `"cells"` and 50 ms for `"scale"`; the first read
+  of a place downloads).
+
 ## Command line
 
 ```bash
@@ -191,6 +363,8 @@ pytest tests/surface_verifier                 # offline: synthetic volume with k
                                               # (napari tests skip without the gui extra)
 pytest tests/surface_verifier -m network      # streams a published PHerc0172 segment
 ```
+
+The sample and corruption tests skip without torch (the `models` extra).
 
 The offline tests render a plane through a volume whose values are linear in x,
 so every sampled value, layer direction, pyramid level, tile seam and hole is

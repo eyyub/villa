@@ -153,6 +153,18 @@ def test_vertex_normals_and_pixel_coords(surface):
     np.testing.assert_allclose(patch.xyz[..., 1], ORIGIN + cols)
 
 
+def test_prepared_points_are_read_like_a_rendered_surface(volume, surface):
+    renderer = Renderer(volume, RenderSettings(offsets=(-4.0, 0.0, 3.0), level=0))
+    rendered = renderer.render(surface, Region(4, 6, 24, 32))
+    rows, cols = np.meshgrid((4 + np.arange(24)) / SPACING, (6 + np.arange(32)) / SPACING, indexing="ij")
+    xyz, _, normals = surface.points_at(rows.astype(np.float32), cols.astype(np.float32), normals=True)
+    np.testing.assert_allclose(renderer.render_points(xyz, normals), rendered.values, atol=1e-4)
+    xyz = np.array(xyz)
+    xyz[3, 5] = np.nan  # a pixel without a point
+    values = renderer.render_points(xyz, normals)
+    assert np.isnan(values[:, 3, 5]).all() and np.isfinite(values).sum() == values.size - 3
+
+
 def test_invalid_vertices_leave_holes(volume):
     xyz = plane_xyz()
     valid = np.ones(xyz.shape[:2], bool)

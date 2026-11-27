@@ -149,6 +149,25 @@ class Renderer:
         values = np.asarray(result.values, dtype=np.float32)
         return RenderResult(values, region, float(step), self.settings.offsets, level)
 
+    def render_points(self, xyz: np.ndarray, normals: np.ndarray, *, step: float = 1.0) -> np.ndarray:
+        """CT at prepared per-pixel points: (layers, rows, cols) float32, NaN where ``xyz`` is not finite.
+
+        ``xyz`` and ``normals`` are (rows, cols, 3), as :func:`flatten.pixel_points`
+        gives them. The level (from ``step``), the CT interpolation and the offsets
+        along the normal are those of :meth:`render`, so an image made from
+        prepared points and one rendered from a surface are read identically.
+        """
+        xyz = np.asarray(xyz, dtype=np.float32)
+        valid = np.isfinite(xyz).all(axis=-1)
+        result = grid.sample_grid(
+            [self._grid_level(self.level_for_step(step))],
+            xyz=np.where(valid[..., None], xyz, np.float32(0.0)),
+            normals=np.where(valid[..., None], np.asarray(normals, dtype=np.float32), np.float32(0.0)),
+            order=self.settings.order,
+            offsets=self.settings.offsets,
+        )
+        return np.where(valid[None], np.asarray(result.values, dtype=np.float32), np.float32(np.nan))
+
     def iter_tiles(
         self, geometry: Geometry, region: Region, *, step: float = 1.0, tile: int = 512
     ) -> Iterator[tuple[tuple[int, int], RenderResult]]:
