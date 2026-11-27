@@ -239,6 +239,42 @@ example.sample          # what it was made from, with its recipe and its labels 
   about 20 ms an example for `"cells"` and 50 ms for `"scale"`; the first read
   of a place downloads).
 
+### Trying corruptions by hand
+
+`corrupt` serves a local web page for applying corruptions to chosen candidates
+of a sample and looking at what the network would be given:
+
+```bash
+python -m vesuvius.surface_verifier corrupt --scroll PHerc0172 --segment 20250917143559
+# then open http://127.0.0.1:8765/   (--port and --host change where it is served)
+```
+
+* **The sample** is chosen by a seed, by a table row and column, or by a click on
+  the map of the segment; the extension by its side, depth, ragged border, or
+  one square only.
+* **A corruption** (`Hinge`, `Shift`, `Stretch`, with its exact signed amount and
+  `vary`) is applied to the candidates clicked in an image, or to the whole
+  extension when none is chosen. Steps add up and can be removed; moving a
+  slider updates the last step.
+* **Three columns** show the clean example, the corrupted one, and their
+  difference (corrupted minus clean). Each is the slab of layers along the
+  normal, shown as one layer, as two cuts across its thickness through the
+  cursor, and as a 3D volume. The 3D view can keep only the layers around the
+  middle one (down to the middle layer alone), hide dark voxels, be cut open at
+  the cursor, show only the candidates, and mark the middle layer.
+* Both ways of drawing the image can be chosen, and so can the number of layers,
+  the distance between them, and the displacement augmentation.
+* The address of the page holds its whole state, so a view can be reopened.
+
+The page is `corruption_app.html`, plain HTML and JavaScript with no outside
+resource; `corruption_app.py` is its server (standard library only) and makes
+the slabs with `example_of`, the code that makes training examples. It needs
+the `models` extra, a browser with WebGL 2 for the 3D view, and the CT chunks:
+the first read of a place downloads them. `corrupt_at(change, sample, generator,
+candidates)` in `corruptions.py` is what applies a corruption to chosen
+candidates, and `direction=1` or `-1` on a corruption fixes the side its amount
+is drawn on.
+
 ## Command line
 
 ```bash
@@ -247,6 +283,7 @@ python -m vesuvius.surface_verifier info --scroll PHerc0172 --segment 2025091714
 python -m vesuvius.surface_verifier render --scroll PHerc0172 --segment 20250917143559 \
     --region 6000,6000,512,512 --offsets=-8:8:2 --cache-dir ~/vcr_cache --out renders/
 python -m vesuvius.surface_verifier view --scroll PHerc0172 --segment 20250917143559   # napari, see Viewer
+python -m vesuvius.surface_verifier corrupt --scroll PHerc0172 --segment 20250917143559   # web page, see Trying corruptions by hand
 ```
 
 `render` writes one windowed PNG per layer, `render.json` (selection, region,

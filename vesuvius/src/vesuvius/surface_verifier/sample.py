@@ -52,7 +52,7 @@ def candidate_cells(shown: torch.Tensor, extension: torch.Tensor) -> torch.Tenso
     return _cells_with(shown, every=True) & _cells_with(extension, every=False)
 
 
-def _corners_of(cells: torch.Tensor) -> torch.Tensor:
+def corners_of(cells: torch.Tensor) -> torch.Tensor:
     """The vertices that are a corner of one of ``cells``: (rows, cols) bool."""
     corners = torch.zeros(cells.shape[0] + 1, cells.shape[1] + 1, dtype=torch.bool, device=cells.device)
     corners[:-1, :-1] |= cells
@@ -246,7 +246,7 @@ def extension_masks(
         if len(choices):
             pick = choices[_randint(generator, 0, len(choices) - 1)]
             cells[pick[0], pick[1]] = True
-    extension = extension & _corners_of(cells)
+    extension = extension & corners_of(cells)
     if not current.any() or not extension.any():
         raise ValueError("no current segment or no extension: the grid has no vertices there")
     return current, extension

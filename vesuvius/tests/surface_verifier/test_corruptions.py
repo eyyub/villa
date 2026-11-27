@@ -9,7 +9,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from vesuvius.surface_verifier.corruptions import CannotApply, Hinge, OneOf, Shift, Stretch, surface_at  # noqa: E402
+from vesuvius.surface_verifier.corruptions import (  # noqa: E402
+    CannotApply, Hinge, OneOf, Shift, Stretch, corrupt_at, surface_at,
+)
 from vesuvius.surface_verifier.flatten import cut_window, left_out, pixel_points  # noqa: E402
 from vesuvius.surface_verifier.geometry import MeshPatch  # noqa: E402
 from vesuvius.surface_verifier.sample import SIDES, Sample, candidate_cells, extension_masks, draw_extension, draw_sample  # noqa: E402
@@ -337,3 +339,35 @@ def test_the_amount_of_a_corruption_can_vary_across_the_extension():
     hinged = Hinge(angle=(1.0, 1.0), least=4.0, vary=0.5)(sample, seeded(2))
     off = (radius_of(hinged.xyz) - radius_of(sample.xyz)).abs()[sample.extension]
     assert 3.9 < float(off.max()) < 4.3
+
+
+def test_a_corruption_can_be_given_its_side_and_applied_to_chosen_candidates():
+    sample = strip_sample(rolled_sheet(), width=3)
+    # The side is fixed instead of drawn: the same amount whatever the seed.
+    for seed in range(6):
+        assert Shift(distance=(5.0, 5.0), direction=-1)(sample, seeded(seed)).recipe[-1][1]["distance"] == -5.0
+        assert Hinge(angle=(12.0, 12.0), least=0.0, direction=1)(sample, seeded(seed)).recipe[-1][1]["angle"] == 12.0
+        assert Stretch(amount=(0.2, 0.2), direction=-1)(sample, seeded(seed)).recipe[-1][1]["amount"] == pytest.approx(-0.2)
+
+    # Chosen candidates: the extension vertices at their corners move, the others stay.
+    cells = torch.zeros(13, 13, dtype=torch.bool)
+    cells[5, 9] = True  # corners (5, 9), (5, 10), (6, 9), (6, 10); column 7 is the border, so all four are extension
+    assert sample.candidates()[5, 9] and sample.extension[5:7, 9:11].all()
+    out = corrupt_at(Shift(distance=(5.0, 5.0), direction=1), sample, seeded(), cells)
+    moved = (out.xyz - sample.xyz).norm(dim=-1) > 0
+    expected = torch.zeros(14, 14, dtype=torch.bool)
+    expected[5:7, 9:11] = True
+    assert torch.equal(moved, expected) and out.recipe == (("Shift", {"distance": 5.0}),)
+    assert torch.equal(out.extension, sample.extension) and out.wrong[5, 9] and not out.wrong[0, 9]
+
+    # A second corruption elsewhere keeps the first one's moves, labels and recipe.
+    cells2 = torch.zeros(13, 13, dtype=torch.bool)
+    cells2[11, 8] = True
+    twice = corrupt_at(Hinge(angle=(20.0, 20.0), least=0.0, direction=-1), out, seeded(), cells2)
+    assert torch.equal(twice.xyz[5:7, 9:11], out.xyz[5:7, 9:11]) and (twice.wrong & out.wrong).sum() == out.wrong.sum()
+    assert [name for name, _ in twice.recipe] == ["Shift", "Hinge"] and twice.wrong[11, 8]
+
+    # An augmentation applied this way sets no label; cells that are not candidates cannot be chosen.
+    assert not corrupt_at(Stretch(amount=(0.1, 0.1), wrong=False), sample, seeded(), cells).wrong.any()
+    with pytest.raises(CannotApply, match="none of the chosen cells is a candidate"):
+        corrupt_at(Shift(), sample, seeded(), torch.zeros(13, 13, dtype=torch.bool))

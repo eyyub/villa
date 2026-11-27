@@ -1,4 +1,4 @@
-"""Command line: list segments, render flattened CT layers, or open the viewer.
+"""Command line: list segments, render flattened CT layers, open the viewer, or try corruptions.
 
     python -m vesuvius.surface_verifier list --scroll PHerc0172
     python -m vesuvius.surface_verifier info --scroll PHerc0172 --segment 20250917143559
@@ -6,12 +6,14 @@
         --region 6000,6000,512,512 --offsets=-8:8:2 --out renders/
     python -m vesuvius.surface_verifier view --scroll PHerc0172 --segment 20250917143559 --offsets=-8:8:2
         (napari; install the 'gui' extra)
+    python -m vesuvius.surface_verifier corrupt --scroll PHerc0172 --segment 20250917143559
+        (a local web page; install the 'models' extra)
 
 A segment is selected from the Open Data catalog (``--scroll``/``--segment``,
 optionally ``--volume``) or by paths (``--surface`` and ``--volume-path``).
 Remote data streams chunk by chunk; ``--cache-dir`` keeps fetched chunks on disk,
 ``--offline`` reads only that cache, and ``--data-root`` reads a local mirror of
-the Open Data bucket wherever a mirrored path exists. ``view`` keeps a disk cache
+the Open Data bucket wherever a mirrored path exists. ``view`` and ``corrupt`` keep a disk cache
 by default (``~/.cache/vesuvius/surface_verifier``, 20 GB at most), so places seen
 before open at once. Offsets that start with ``-`` need ``=`` (``--offsets=-8:8:2``).
 """
@@ -163,7 +165,8 @@ def cmd_render(args) -> None:
         print(f"wrote {len(files)} layers of {rows}x{cols} to {out}")
 
 
-def cmd_view(args) -> None:
+def _default_disk_cache(args) -> None:
+    """Keep fetched chunks in the default disk cache, unless the options say otherwise."""
     if args.no_disk_cache:
         if args.cache_dir or args.offline:
             raise SystemExit("--no_disk_cache excludes --cache_dir and --offline")
@@ -171,6 +174,32 @@ def cmd_view(args) -> None:
         args.cache_dir = str(default_cache_dir())
         if args.cache_max_gb is None:
             args.cache_max_gb = VIEW_CACHE_GB
+
+
+def cmd_corrupt(args) -> None:
+    _default_disk_cache(args)
+    from .corruption_app import CorruptionApp, serve  # needs torch
+    from .geometry import patch_from_surface
+
+    with _open(args) as segment:
+        patch = patch_from_surface(segment.surface, source=segment.ref.name)
+
+        def renderer_for(offsets: tuple[float, ...]) -> Renderer:
+            return Renderer(segment.volume, RenderSettings(offsets=offsets, interpolation=args.interpolation))
+
+        server = serve(CorruptionApp(patch, renderer_for, name=segment.ref.name), args.host, args.port)
+        host, port = server.server_address[:2]
+        print(f"corruption page for {segment.ref.name}: http://{host}:{port}/   (Ctrl+C stops it)", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+
+
+def cmd_view(args) -> None:
+    _default_disk_cache(args)
     # A few cores stay free for the window while chunks are decoded.
     threads = max(4, min(32, (os.cpu_count() or 8) - 4))
     opened: dict = {}
@@ -230,6 +259,14 @@ def build_parser() -> HyphenUnderscoreParser:
     p.add_argument("--interpolation", choices=("bicubic", "linear"), default="bicubic")
     p.add_argument("--no_disk_cache", action="store_true", help="keep fetched chunks in memory only")
     p.set_defaults(func=cmd_view)
+
+    p = sub.add_parser("corrupt", help="local web page to apply corruptions to a sample and see the slabs (needs the 'models' extra)")
+    _add_selection(p)
+    p.add_argument("--host", default="127.0.0.1", help="address to serve on (default: this machine only)")
+    p.add_argument("--port", type=int, default=8765, help="port to serve on (0 picks a free one)")
+    p.add_argument("--interpolation", choices=("bicubic", "linear"), default="bicubic")
+    p.add_argument("--no_disk_cache", action="store_true", help="keep fetched chunks in memory only")
+    p.set_defaults(func=cmd_corrupt)
     return parser
 
 

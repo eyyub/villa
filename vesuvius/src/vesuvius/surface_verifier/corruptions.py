@@ -20,6 +20,10 @@ Two settings are shared by the corruptions:
   smoothly over the grid, so the drawn amount is the smallest one; 0 gives
   every vertex the same amount.
 
+``direction`` fixes the side an amount is drawn on (1 or -1) instead of drawing
+it (0), and :func:`corrupt_at` applies a corruption to chosen candidates, for
+looking at one corruption at one place.
+
 ``wrong=False`` on a corruption makes it leave the labels alone, for moves that
 are to be used as augmentation rather than as negatives. :class:`Displace` is an
 augmentation only: it moves every vertex a little and never sets a label.
@@ -32,13 +36,13 @@ module needs torch (the ``models`` extra).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
 import vc_reader.torch as vc_torch
 
-from .sample import Sample
+from .sample import Sample, corners_of
 
 _NUDGE = 1e-3  # of a grid cell: enough to ask for the surface patch on the other side of a vertex
 
@@ -51,7 +55,10 @@ def _uniform(generator: torch.Generator, low: float, high: float) -> float:
     return float(low + (high - low) * torch.rand((), generator=generator))
 
 
-def _sign(generator: torch.Generator) -> float:
+def _sign(generator: torch.Generator, direction: int = 0) -> float:
+    """1 or -1: ``direction`` when it is not 0, drawn otherwise."""
+    if direction:
+        return 1.0 if direction > 0 else -1.0
     return 1.0 if float(torch.rand((), generator=generator)) < 0.5 else -1.0
 
 
@@ -139,7 +146,8 @@ class Hinge:
 
     ``angle`` is the range in degrees, drawn to either side of the sheet. The
     angle is raised where needed so that the vertex that moves most moves at
-    least ``least`` voxels off the sheet. ``share`` and ``vary``: see the module.
+    least ``least`` voxels off the sheet. ``share``, ``vary`` and ``direction``:
+    see the module.
     """
 
     angle: tuple[float, float] = (5.0, 30.0)
@@ -147,6 +155,7 @@ class Hinge:
     share: tuple[float, float] = (1.0, 1.0)
     vary: float = 0.0
     wrong: bool = True
+    direction: int = 0
 
     def __call__(self, sample: Sample, generator: torch.Generator) -> Sample:
         places, base, factor, values = _part(sample, generator, self.share, self.vary)
@@ -163,7 +172,7 @@ class Hinge:
         reach = (self.least / arm.norm(dim=-1)).clamp(max=1.0)
         needed = math.degrees(float((torch.asin(reach) / factor).min()))
         low = max(float(self.angle[0]), needed)
-        angle = _sign(generator) * _uniform(generator, low, max(float(self.angle[1]), low))
+        angle = _sign(generator, self.direction) * _uniform(generator, low, max(float(self.angle[1]), low))
         turn = (math.radians(angle) * factor)[:, None]
         points = origin + arm * torch.cos(turn) + torch.linalg.cross(axis, arm) * torch.sin(turn)
         return _moved(sample, places, points, "Hinge", {"angle": angle, **values}, self.wrong)
@@ -174,20 +183,21 @@ class Shift:
     """The extension lies beside the sheet: every corrupted vertex moves along its normal.
 
     ``distance`` is the range in voxels, drawn to either side of the sheet.
-    ``share`` and ``vary``: see the module.
+    ``share``, ``vary`` and ``direction``: see the module.
     """
 
     distance: tuple[float, float] = (4.0, 12.0)
     share: tuple[float, float] = (1.0, 1.0)
     vary: float = 0.0
     wrong: bool = True
+    direction: int = 0
 
     def __call__(self, sample: Sample, generator: torch.Generator) -> Sample:
         places, _, factor, values = _part(sample, generator, self.share, self.vary)
         _, normal, found = surface_at(sample.xyz, sample.valid, places)
         if not found.all():
             raise CannotApply("an extension vertex has no surface normal")
-        distance = _sign(generator) * _uniform(generator, *self.distance)
+        distance = _sign(generator, self.direction) * _uniform(generator, *self.distance)
         points = _at(sample.xyz, places) + (distance * factor)[:, None] * normal
         return _moved(sample, places, points, "Shift", {"distance": distance, **values}, self.wrong)
 
@@ -199,23 +209,39 @@ class Stretch:
     Each corrupted vertex slides along the surface, away from its base or
     towards it: its place in the grid, measured from the base, is multiplied by
     ``1 + amount`` and its point is read from the grid there. ``amount`` is the
-    range of that fraction, drawn longer or shorter. ``share`` and ``vary``: see
-    the module.
+    range of that fraction, drawn longer or shorter. ``share``, ``vary`` and
+    ``direction``: see the module.
     """
 
     amount: tuple[float, float] = (0.1, 0.3)
     share: tuple[float, float] = (1.0, 1.0)
     vary: float = 0.0
     wrong: bool = True
+    direction: int = 0
 
     def __call__(self, sample: Sample, generator: torch.Generator) -> Sample:
         places, base, factor, values = _part(sample, generator, self.share, self.vary)
-        amount = _sign(generator) * _uniform(generator, *self.amount)
+        amount = _sign(generator, self.direction) * _uniform(generator, *self.amount)
         target = base + (1.0 + amount * factor)[:, None] * (places - base).float()
         points, _, found = surface_at(sample.xyz, sample.valid, target)
         if not found.all():
             raise CannotApply("the stretched extension reaches past the surface")
         return _moved(sample, places, points, "Stretch", {"amount": amount, **values}, self.wrong)
+
+
+def corrupt_at(change, sample: Sample, generator: torch.Generator, candidates: torch.Tensor) -> Sample:
+    """``change`` applied to the chosen ``candidates`` only: the extension vertices at their corners move.
+
+    ``candidates`` is a (rows - 1, cols - 1) mask over the grid cells. The rest of
+    the extension stays where it is, and the labels and the recipe of ``sample``
+    are kept, so corruptions can be applied one after the other at different places.
+    """
+    chosen = corners_of(candidates.to(sample.extension.device) & sample.candidates()) & sample.extension
+    if not chosen.any():
+        raise CannotApply("none of the chosen cells is a candidate")
+    out = change(replace(sample, extension=chosen, wrong=None, recipe=()), generator)
+    moved = (out.xyz != sample.xyz).any(dim=-1)
+    return sample.moved(out.xyz, out.recipe[-1], off_sheet=moved if out.wrong.any() else None)
 
 
 @dataclass(frozen=True)

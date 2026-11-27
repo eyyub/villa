@@ -11,7 +11,7 @@ torch = pytest.importorskip("torch")
 
 from vesuvius.surface_verifier.corruptions import Displace, Hinge, Shift, Sometimes, Stretch  # noqa: E402
 from vesuvius.surface_verifier.examples import (  # noqa: E402
-    ExampleSettings, block_half, draw_block, example_of, make_example,
+    ExampleSettings, block_at, block_half, draw_block, example_of, make_example,
 )
 from vesuvius.surface_verifier.geometry import MeshPatch  # noqa: E402
 from vesuvius.surface_verifier.sample import Sample, draw_sample, extension_masks  # noqa: E402
@@ -80,6 +80,14 @@ def test_a_block_is_centred_on_an_existing_vertex():
         assert np.array_equal(block.xyz, holed.xyz[row : row + 17, col : col + 17])
     with pytest.raises(ValueError, match="smaller than a block"):
         draw_block(sheet, seeded(), half=40)
+
+    # A block at a chosen vertex.
+    block = block_at(sheet, (30, 40), half=5)
+    assert block.origin == (25, 35) and np.array_equal(block.xyz, sheet.xyz[25:36, 35:46])
+    with pytest.raises(ValueError, match="reaches past the surface grid"):
+        block_at(sheet, (3, 40), half=5)
+    with pytest.raises(ValueError, match="has no vertex at"):
+        block_at(holed, (30, 10), half=5)
 
 
 @BOTH

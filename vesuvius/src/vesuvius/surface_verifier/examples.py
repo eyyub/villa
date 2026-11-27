@@ -131,6 +131,21 @@ def block_half(settings: "ExampleSettings", spacing: float) -> int:
     return int(math.ceil(0.75 * max(settings.shape) * float(settings.step) / float(spacing))) + 4
 
 
+def block_at(patch: MeshPatch, middle: tuple[int, int], *, half: int) -> MeshPatch:
+    """The square block of ``2 * half + 1`` vertices a side around the vertex ``middle`` (row, col) of ``patch``."""
+    rows, cols = patch.shape
+    row, col = int(middle[0]) - half, int(middle[1]) - half
+    if row < 0 or col < 0 or row + 2 * half + 1 > rows or col + 2 * half + 1 > cols:
+        raise ValueError(f"a block of {2 * half + 1} around {tuple(middle)} reaches past the surface grid {rows}x{cols}")
+    if not patch.valid[row + half, col + half]:
+        raise ValueError(f"the surface has no vertex at {tuple(middle)}")
+    block = (slice(row, row + 2 * half + 1), slice(col, col + 2 * half + 1))
+    return MeshPatch(
+        xyz=patch.xyz[block], valid=patch.valid[block], scale=patch.scale,
+        origin=(patch.origin[0] + row, patch.origin[1] + col), source=patch.source,
+    )
+
+
 def draw_block(patch: MeshPatch, generator: torch.Generator, *, half: int, filled: float = 0.5) -> MeshPatch:
     """A square block of ``2 * half + 1`` vertices a side around a random vertex of ``patch``.
 
@@ -140,17 +155,13 @@ def draw_block(patch: MeshPatch, generator: torch.Generator, *, half: int, fille
     rows, cols = patch.shape
     if rows < 2 * half + 1 or cols < 2 * half + 1:
         raise ValueError(f"the surface grid {rows}x{cols} is smaller than a block of {2 * half + 1}")
-    middles = np.argwhere(patch.valid[half : rows - half, half : cols - half])
+    middles = np.argwhere(patch.valid[half : rows - half, half : cols - half]) + half
     if not len(middles):
         raise ValueError("the surface has no vertex that can be the middle of a block")
     for _ in range(100):
-        row, col = middles[int(torch.randint(len(middles), (), generator=generator))]
-        block = (slice(row, row + 2 * half + 1), slice(col, col + 2 * half + 1))
-        if patch.valid[block].mean() >= filled:
-            return MeshPatch(
-                xyz=patch.xyz[block], valid=patch.valid[block], scale=patch.scale,
-                origin=(patch.origin[0] + int(row), patch.origin[1] + int(col)), source=patch.source,
-            )
+        block = block_at(patch, middles[int(torch.randint(len(middles), (), generator=generator))], half=half)
+        if block.valid.mean() >= filled:
+            return block
     raise ValueError("no block of the surface is filled enough")
 
 

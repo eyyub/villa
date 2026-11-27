@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Corruptions on a sample</title>
+<style>
+/* Layout: controls in a column on the left; on the right three columns (clean, corrupted, difference),
+   each showing the same slab as one layer, as two cuts across its thickness, and as a 3D volume. */
+:root { --bg: #101319; --panel: #181c25; --line: #2c3342; --fg: #e6e9f0; --muted: #98a1b3; --accent: #ffb347;
+  --right: #3cd278; --wrong: #ff463c; --pick: #ffd700; --cursor: #00dcff; color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; display: flex; min-height: 100vh; }
+aside { width: 310px; flex: none; background: var(--panel); border-right: 1px solid var(--line); padding: 14px 14px 40px; overflow-y: auto; max-height: 100vh; position: sticky; top: 0; }
+main { flex: 1; min-width: 0; padding: 14px 18px 60px; }
+h1 { font-size: 17px; margin: 0 0 2px; } h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 18px 0 8px; }
+h3 { font-size: 15px; margin: 22px 0 6px; }
+p.note { color: var(--muted); margin: 4px 0 8px; font-size: 13px; }
+label.row { display: grid; grid-template-columns: 96px 1fr 70px; align-items: center; gap: 8px; margin: 5px 0; }
+label.row.two { grid-template-columns: 104px 1fr; }
+label.check { display: flex; gap: 7px; align-items: center; margin: 5px 0; }
+input[type=number], select { width: 100%; background: #0f1218; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; font: inherit; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+output { font-variant-numeric: tabular-nums; text-align: right; color: var(--fg); }
+button { background: #262c3a; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 10px; font: inherit; cursor: pointer; }
+button:hover { background: #303849; } button.main { background: var(--accent); color: #1b1300; border-color: var(--accent); font-weight: 600; }
+.buttons { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+#map { width: 100%; height: auto; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 4px; cursor: crosshair; display: block; }
+#status { min-height: 22px; color: var(--muted); } #status.error { color: #ff8a80; font-weight: 600; }
+#summary { color: var(--muted); margin: 2px 0 6px; }
+.cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.cols > div { min-width: 0; } .cols .head { font-weight: 600; padding-bottom: 4px; }
+canvas.img { width: 100%; height: auto; display: block; image-rendering: pixelated; background: #0b0d12; border: 1px solid var(--line); cursor: crosshair; }
+canvas.cut { width: 100%; display: block; image-rendering: pixelated; background: #0b0d12; border: 1px solid var(--line); margin-bottom: 6px; }
+canvas.gl { width: 100%; height: auto; display: block; background: #0b0d12; border: 1px solid var(--line); cursor: grab; touch-action: none; }
+.cutname { color: var(--muted); font-size: 12px; margin: 2px 0; }
+.bar { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; margin: 6px 0 8px; }
+.bar label { display: flex; gap: 7px; align-items: center; } .bar input[type=range] { width: 150px; }
+.key span { margin-right: 14px; white-space: nowrap; } .key i { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+#readout { color: var(--muted); font-variant-numeric: tabular-nums; min-height: 20px; margin-top: 6px; }
+#steps { list-style: none; padding: 0; margin: 6px 0; } #steps li { display: flex; gap: 8px; align-items: flex-start; padding: 5px 0; border-top: 1px solid var(--line); font-size: 13px; }
+#steps li span { flex: 1; } #steps li button { padding: 0 7px; }
+@media (max-width: 1100px) { body { flex-direction: column; } aside { width: 100%; max-height: none; position: static; border-right: 0; border-bottom: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Corruptions on a sample</h1>
+  <p class="note" id="segname"></p>
+
+  <h2>Sample</h2>
+  <label class="row two">Seed <input type="number" id="seed" min="0" step="1"></label>
+  <div class="buttons"><button id="random">Random place</button></div>
+  <label class="row two">Table row <input type="number" id="row" step="1"></label>
+  <label class="row two">Table column <input type="number" id="col" step="1"></label>
+  <div class="buttons"><button id="go">Go to row, column</button></div>
+  <canvas id="map" width="10" height="10"></canvas>
+  <p class="note">Map of the segment's table. Click it to choose the place; the box is the block in use.</p>
+
+  <h2>Extension</h2>
+  <label class="row two">Side <select id="side"><option>right</option><option>down</option><option>left</option><option>up</option></select></label>
+  <label class="row">Squares deep <input type="range" id="width" min="1" max="4" step="1"><output id="widthOut"></output></label>
+  <label class="row">Ragged border <input type="range" id="ragged" min="0" max="2" step="1"><output id="raggedOut"></output></label>
+  <label class="row two">Border seed <input type="number" id="extSeed" min="0" step="1"></label>
+  <label class="check"><input type="checkbox" id="square"> One square only</label>
+
+  <h2>Image</h2>
+  <label class="row two">Drawn <select id="image">
+    <option value="cells">every square 20 × 20 pixels</option>
+    <option value="scale">one pixel = one voxel (flatten)</option></select></label>
+  <label class="row two">Layers <input type="number" id="layers" min="1" max="65" step="2"></label>
+  <label class="row two">Voxels between layers <input type="number" id="spacing" min="0.25" step="0.25"></label>
+  <label class="row">Displacement <input type="range" id="displace" min="0" max="2" step="0.1"><output id="displaceOut"></output></label>
+  <p class="note">Displacement is the augmentation: every point moves by a smooth field of at most this many voxels, in the clean and the corrupted example alike.</p>
+
+  <h2>Corruption</h2>
+  <label class="row two">Kind <select id="kind"><option>Hinge</option><option>Shift</option><option>Stretch</option></select></label>
+  <label class="row"><span id="amountName">Angle</span> <input type="range" id="amount"><output id="amountOut"></output></label>
+  <label class="row">Vary <input type="range" id="vary" min="0" max="1" step="0.05"><output id="varyOut"></output></label>
+  <label class="row two" id="leastRow">Least move (voxels) <input type="number" id="least" min="0" step="0.5"></label>
+  <p class="note" id="kindNote"></p>
+  <p class="note">Click candidates in an image to choose where (drag to choose several). With none chosen, the whole extension is corrupted.</p>
+  <div class="buttons"><button class="main" id="apply">Apply</button><button id="all">Choose all</button><button id="none">Choose none</button></div>
+  <label class="check"><input type="checkbox" id="live" checked> Moving a slider updates the last step, when it is of this kind</label>
+
+  <h2>Steps applied</h2>
+  <ul id="steps"></ul>
+  <div class="buttons"><button id="undo">Remove last</button><button id="reset">Remove all</button></div>
+</aside>
+
+<main>
+  <div id="status">loading…</div>
+  <div id="summary"></div>
+  <div class="key">
+    <span><i style="background: var(--right)"></i>candidate labelled right</span>
+    <span><i style="background: var(--wrong)"></i>candidate labelled wrong</span>
+    <span><i style="background: var(--pick)"></i>chosen for the next step</span>
+    <span><i style="background: #161c34"></i>no 3D point</span>
+    <span><i style="background: #ff5240"></i>brighter after corruption</span>
+    <span><i style="background: #4d8cff"></i>darker after corruption</span>
+  </div>
+
+  <h3>One layer of the slab</h3>
+  <div class="bar">
+    <label>Layer <input type="range" id="layer" min="0" max="0" step="1"> <output id="layerOut"></output></label>
+    <button id="middle">Middle layer</button>
+    <label><input type="checkbox" id="lines" checked> square borders</label>
+    <label><input type="checkbox" id="labels" checked> labels</label>
+    <label>Difference × <input type="range" id="gain" min="1" max="8" step="0.5"> <output id="gainOut"></output></label>
+  </div>
+  <div class="cols">
+    <div><div class="head">Clean</div><canvas class="img" id="img0"></canvas></div>
+    <div><div class="head">Corrupted</div><canvas class="img" id="img1"></canvas></div>
+    <div><div class="head">Difference (corrupted − clean)</div><canvas class="img" id="img2"></canvas></div>
+  </div>
+  <div id="readout"></div>
+
+  <h3>Cuts across the thickness of the slab, through the cursor</h3>
+  <div class="bar">
+    <label>Height of a layer <input type="range" id="cut" min="1" max="10" step="1"> <output id="cutOut"></output></label>
+    <span class="note">Top of a cut is the first layer (most negative offset). Yellow ticks: the middle layer, on the sheet. Blue ticks: the layer shown above.</span>
+  </div>
+  <div class="cols">
+    <div><div class="cutname">along the row (left to right)</div><canvas class="cut" id="cutr0"></canvas><div class="cutname">along the column (top to bottom)</div><canvas class="cut" id="cutc0"></canvas></div>
+    <div><div class="cutname">along the row</div><canvas class="cut" id="cutr1"></canvas><div class="cutname">along the column</div><canvas class="cut" id="cutc1"></canvas></div>
+    <div><div class="cutname">along the row</div><canvas class="cut" id="cutr2"></canvas><div class="cutname">along the column</div><canvas class="cut" id="cutc2"></canvas></div>
+  </div>
+
+  <h3>The slab in 3D</h3>
+  <div class="bar">
+    <label>Layers kept around the middle <input type="range" id="keep" min="0" max="0" step="1"> <output id="keepOut"></output></label>
+    <button id="keepMid">Middle layer only</button><button id="keepAll">Whole slab</button>
+    <label>Thickness × <input type="range" id="zex" min="1" max="8" step="0.5"> <output id="zexOut"></output></label>
+  </div>
+  <div class="bar">
+    <label>Opacity <input type="range" id="opacity" min="0" max="100" step="1"> <output id="opacityOut"></output></label>
+    <label>Hide voxels darker than <input type="range" id="threshold" min="0" max="100" step="1"> <output id="thresholdOut"></output></label>
+    <label>Label colour <input type="range" id="tint" min="0" max="100" step="5"> <output id="tintOut"></output></label>
+  </div>
+  <div class="bar">
+    <label>Rows shown <input type="range" id="cutRow" min="1" max="100" step="1"> <output id="cutRowOut"></output></label>
+    <label>Columns shown <input type="range" id="cutCol" min="1" max="100" step="1"> <output id="cutColOut"></output></label>
+    <button id="cutCursor">Cut at the cursor</button><button id="cutNone">No cut</button>
+    <label><input type="checkbox" id="onlyExt"> only the candidates</label>
+    <label><input type="checkbox" id="mid"> mark the middle layer</label>
+    <button id="resetView">Reset view</button>
+  </div>
+  <p class="note">Drag to turn, wheel to zoom. The three views turn together. Up is the first layer (most negative offset).</p>
+  <div class="cols">
+    <div><canvas class="gl" id="gl0" width="560" height="400"></canvas></div>
+    <div><canvas class="gl" id="gl1" width="560" height="400"></canvas></div>
+    <div><canvas class="gl" id="gl2" width="560" height="400"></canvas></div>
+  </div>
+  <p class="note" id="glNote"></p>
+</main>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const KINDS = {
+  Hinge: {name: 'Angle', unit: '°', min: -45, max: 45, step: 0.5, start: 20, digits: 1,
+    note: 'The chosen points turn about where the extension meets the current segment. A point d voxels from there moves d × sin(angle) off the sheet.'},
+  Shift: {name: 'Distance', unit: ' vox', min: -20, max: 20, step: 0.5, start: 8, digits: 1,
+    note: 'The chosen points move along the normal of the sheet by this many voxels.'},
+  Stretch: {name: 'Length', unit: '', min: -0.5, max: 0.5, step: 0.01, start: 0.25, digits: 2,
+    note: 'The chosen points slide along the sheet: their distance from the current segment is multiplied by 1 + this value. They stay on the sheet.'},
+};
+const defaults = () => ({place: {seed: 1}, extension: {side: 'right', width: 3, ragged: 0, square: false, seed: 0},
+  image: 'cells', layers: 33, spacing: 1, displace: {size: 0, seed: 0}, steps: []});
+let state = defaults();
+const view = {layer: -1, cursor: null, lines: true, labels: true, gain: 2, cut: 4, keep: -1, zex: 3, opacity: 100, threshold: 0,
+  tint: 35, cutRow: 100, cutCol: 100, onlyExt: false, mid: false, yaw: -35, tilt: 60, zoom: 1,
+  kind: 'Hinge', amount: 20, vary: 0, least: 0, live: true};
+let data = null, segment = null, mapImage = null, busy = false, queued = null;
+const chosen = new Set();  // numbers of the grid cells chosen for the next step, in the sample's own grid
+
+// ---------- state in the address, so a view can be reopened ----------
+function readHash() {
+  if (location.hash.length < 2) return;
+  try {
+    const saved = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+    if (saved.s) state = Object.assign(defaults(), saved.s);
+    if (saved.v) Object.assign(view, saved.v);
+  } catch (e) { /* an address that is not ours: start fresh */ }
+}
+function writeHash() {
+  const v = Object.assign({}, view);
+  history.replaceState(null, '', '#' + encodeURIComponent(JSON.stringify({s: state, v})));
+}
+
+// ---------- talking to the server ----------
+function bytes(text) {
+  const raw = atob(text), out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function unpack(p) {
+  return {slab: bytes(p.slab), known: bytes(p.known), candidate: bytes(p.candidate), wrong: bytes(p.wrong),
+    cell: new Int32Array(bytes(p.cell).buffer), candidates: p.candidates, wrongCandidates: p.wrong_candidates, leftOut: p.left_out};
+}
+function setStatus(text, error) { $('status').textContent = text; $('status').className = error ? 'error' : ''; }
+
+async function refresh(onFail) {
+  if (busy) { queued = onFail || (() => {}); return; }
+  busy = true;
+  setStatus('reading the scan… (the first read of a place downloads it and can take half a minute)');
+  try {
+    const answer = await fetch('/api/scene', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(Object.assign({}, state, {have: data ? data.key : null}))});
+    const out = await answer.json();
+    if (out.error) { setStatus(out.error, true); if (onFail) onFail(); }
+    else { accept(out); setStatus(''); }
+  } catch (e) { setStatus('the server did not answer: ' + e, true); if (onFail) onFail(); }
+  busy = false;
+  if (queued) { const next = queued; queued = null; refresh(next); }
+}
+// Change the request, and take the change back if the server refuses it.
+function change(edit) {
+  const before = JSON.stringify(state);
+  edit();
+  refresh(() => { state = JSON.parse(before); syncControls(); });
+}
+
+function accept(out) {
+  const [L, H, W] = out.shape;
+  const clean = out.clean ? unpack(out.clean) : data.clean;
+  const corr = unpack(out.corrupted);
+  const sameGrid = data && data.origin[0] === out.origin[0] && data.origin[1] === out.origin[1] && data.grid[1] === out.grid[1];
+  if (!sameGrid) chosen.clear();
+  const n = L * H * W, diff = new Int16Array(n), diffBytes = new Uint8Array(n);
+  for (let i = 0; i < n; i++) { const d = corr.slab[i] - clean.slab[i]; diff[i] = d; diffBytes[i] = 128 + (d >> 1); }
+  data = {key: out.key, image: out.image, L, H, W, offsets: out.offsets, grid: out.grid, origin: out.origin, middle: out.middle, block: out.block,
+    steps: out.steps, clean, corr, diff, diffBytes};
+  if (view.layer < 0 || view.layer >= L) view.layer = (L - 1) >> 1;
+  if (!view.cursor || view.cursor.x >= W || view.cursor.y >= H) view.cursor = {x: W >> 1, y: H >> 1};
+  if (view.keep < 0 || view.keep > (L - 1) >> 1) view.keep = (L - 1) >> 1;
+  $('layer').max = L - 1; $('keep').max = (L - 1) >> 1;
+  $('row').value = out.middle[0]; $('col').value = out.middle[1];
+  syncControls(); showSteps(); showSummary(); drawMap(); upload3D(); drawAll(); writeHash();
+}
+
+// ---------- the sidebar ----------
+function syncControls() {
+  $('seed').value = state.place.seed ?? '';
+  if (data) { $('row').value = data.middle[0]; $('col').value = data.middle[1]; }
+  const e = state.extension;
+  $('side').value = e.side; $('width').value = e.width; $('ragged').value = e.ragged; $('extSeed').value = e.seed; $('square').checked = e.square;
+  $('image').value = state.image; $('layers').value = state.layers; $('spacing').value = state.spacing; $('displace').value = state.displace.size;
+  const k = KINDS[view.kind];
+  $('kind').value = view.kind; $('amountName').textContent = k.name; $('kindNote').textContent = k.note;
+  Object.assign($('amount'), {min: k.min, max: k.max, step: k.step}); $('amount').value = view.amount;
+  $('vary').value = view.vary; $('least').value = view.least; $('leastRow').style.display = view.kind === 'Hinge' ? '' : 'none';
+  $('live').checked = view.live;
+  for (const id of ['lines', 'labels', 'onlyExt', 'mid']) $(id).checked = view[id];
+  for (const id of ['gain', 'cut', 'zex', 'opacity', 'threshold', 'tint', 'cutRow', 'cutCol', 'layer', 'keep']) $(id).value = view[id];
+  showOutputs();
+}
+function showOutputs() {
+  const k = KINDS[view.kind], e = state.extension;
+  $('widthOut').textContent = e.width; $('raggedOut').textContent = e.ragged; $('displaceOut').textContent = (+state.displace.size).toFixed(1);
+  $('amountOut').textContent = (view.kind === 'Stretch' ? '× ' + (1 + view.amount).toFixed(2) : (view.amount > 0 ? '+' : '') + (+view.amount).toFixed(k.digits) + k.unit);
+  $('varyOut').textContent = (+view.vary).toFixed(2);
+  $('gainOut').textContent = view.gain; $('cutOut').textContent = view.cut + ' px'; $('zexOut').textContent = view.zex;
+  $('opacityOut').textContent = view.opacity >= 100 ? 'solid' : view.opacity; $('thresholdOut').textContent = view.threshold + '%';
+  $('tintOut').textContent = view.tint + '%'; $('cutRowOut').textContent = view.cutRow + '%'; $('cutColOut').textContent = view.cutCol + '%';
+  if (data) {
+    const off = data.offsets[view.layer];
+    $('layerOut').textContent = (view.layer + 1) + ' of ' + data.L + ', offset ' + (off > 0 ? '+' : '') + off + ' voxels';
+    $('keepOut').textContent = view.keep === 0 ? 'middle layer only' : '± ' + view.keep + ' (' + (2 * view.keep + 1) + ' of ' + data.L + ' layers)';
+  }
+}
+function describe(step, made) {
+  const v = made ? made.values : {};
+  let text = step.kind + ': ';
+  if (step.kind === 'Hinge') text += 'angle ' + fmt(v.angle ?? step.amount, 1) + '°';
+  if (step.kind === 'Shift') text += fmt(v.distance ?? step.amount, 1) + ' voxels along the normal';
+  if (step.kind === 'Stretch') text += 'length × ' + (1 + (v.amount ?? step.amount)).toFixed(2);
+  if (step.vary > 0) text += ', up to ' + (1 + step.vary).toFixed(2) + ' times that';
+  text += step.cells && step.cells.length ? ' on ' + step.cells.length + ' chosen candidates' : ' on the whole extension';
+  if (made) text += '. ' + made.vertices + ' points moved ' + made.least_move.toFixed(1) + ' to ' + made.most_move.toFixed(1) + ' voxels.';
+  return text;
+}
+const fmt = (v, digits) => (v > 0 ? '+' : '') + (+v).toFixed(digits);
+function showSteps() {
+  const list = $('steps'); list.textContent = '';
+  if (!state.steps.length) { const li = document.createElement('li'); li.textContent = 'None: the corrupted example is the clean one.'; list.append(li); return; }
+  state.steps.forEach((step, i) => {
+    const li = document.createElement('li'), span = document.createElement('span'), del = document.createElement('button');
+    span.textContent = (i + 1) + '. ' + describe(step, data && data.steps[i]);
+    del.textContent = '×'; del.title = 'Remove this step';
+    del.onclick = () => change(() => state.steps.splice(i, 1));
+    li.append(span, del); list.append(li);
+  });
+}
+function showSummary() {
+  const d = data, r0 = d.origin[0], c0 = d.origin[1];
+  let text = 'Block of ' + d.block + ' × ' + d.block + ' table points, rows ' + r0 + '–' + (r0 + d.block - 1) + ', columns ' + c0 + '–' + (c0 + d.block - 1) +
+    ' · slab ' + d.L + ' layers × ' + d.H + ' × ' + d.W + ' pixels · ' + d.corr.candidates + ' candidates shown, ' + d.corr.wrongCandidates + ' labelled wrong';
+  if (d.clean.leftOut) text += ' · training would leave the clean sample out (' + d.clean.leftOut + ')';
+  if (d.corr.leftOut && state.steps.length) text += ' · training would leave the corrupted sample out (' + d.corr.leftOut + ')';
+  $('summary').textContent = text;
+}
+function drawMap() {
+  if (!segment) return;
+  const [rows, cols] = segment.shape, canvas = $('map'), ctx = canvas.getContext('2d');
+  if (!mapImage) {
+    canvas.width = cols; canvas.height = rows;
+    mapImage = ctx.createImageData(cols, rows);
+    const valid = bytes(segment.valid);
+    for (let i = 0; i < rows * cols; i++) { const v = valid[i] ? 120 : 20; mapImage.data.set([v, v, v + 12, 255], 4 * i); }
+  }
+  ctx.putImageData(mapImage, 0, 0);
+  if (data) {
+    ctx.strokeStyle = '#ffb347'; ctx.lineWidth = Math.max(2, cols / 150);
+    ctx.strokeRect(data.origin[1], data.origin[0], data.block, data.block);
+  }
+}
+
+// ---------- one layer ----------
+const overlays = [null, null, null];
+function buildOverlays() {
+  const {W, H} = data;
+  [data.clean, data.corr, data.corr].forEach((set, kind) => {
+    const canvas = overlays[kind] || (overlays[kind] = document.createElement('canvas'));
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext('2d'), img = ctx.createImageData(W, H), px = img.data, cell = set.cell;
+    for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i++) {
+      const c = cell[i];
+      if (c < 0) continue;
+      const before = (x > 0 && cell[i - 1] !== c) || (y > 0 && cell[i - W] !== c);
+      // One line between two candidates; a candidate's outer side also gets one where its neighbour is not a candidate.
+      const border = before || x === 0 || y === 0 || x === W - 1 || y === H - 1 || !set.candidate[i + 1] || !set.candidate[i + W];
+      let r = 0, g = 0, b = 0, a = 0;
+      if (chosen.has(c) && set.candidate[i]) { r = 255; g = 215; b = 0; a = 80; }
+      if (view.lines && before && !a) { r = g = b = 255; a = 38; }
+      if (set.candidate[i] && border) {
+        if (chosen.has(c)) { r = 255; g = 215; b = 0; a = 255; }
+        else if (view.labels) { [r, g, b] = set.wrong[i] ? [255, 70, 60] : [60, 210, 120]; a = 235; }
+      }
+      px[4 * i] = r; px[4 * i + 1] = g; px[4 * i + 2] = b; px[4 * i + 3] = a;
+    }
+    ctx.putImageData(img, 0, 0);
+  });
+}
+// The colour of one voxel of the clean (0), corrupted (1) or difference (2) slab; i is the pixel, v the voxel index.
+function colour(kind, i, v, out, at) {
+  const d = data;
+  if (kind < 2) {
+    const set = kind ? d.corr : d.clean;
+    if (set.known[i]) { const g = set.slab[v]; out[at] = g; out[at + 1] = g; out[at + 2] = g; }
+    else { out[at] = 22; out[at + 1] = 28; out[at + 2] = 52; }
+  } else if (!d.clean.known[i] && !d.corr.known[i]) { out[at] = 22; out[at + 1] = 28; out[at + 2] = 52; }
+  else if (d.clean.known[i] !== d.corr.known[i]) { out[at] = 95; out[at + 1] = 60; out[at + 2] = 115; }
+  else {
+    const s = d.diff[v] * view.gain, m = Math.min(255, Math.abs(s));
+    if (s > 0) { out[at] = 14 + m * 0.94; out[at + 1] = 14 + m * 0.26; out[at + 2] = 18 + m * 0.2; }
+    else { out[at] = 14 + m * 0.24; out[at + 1] = 14 + m * 0.5; out[at + 2] = 18 + m * 0.93; }
+  }
+  out[at + 3] = 255;
+}
+function drawLayers() {
+  const {W, H} = data, base = view.layer * W * H;
+  for (let kind = 0; kind < 3; kind++) {
+    const canvas = $('img' + kind);
+    if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+    const ctx = canvas.getContext('2d'), img = ctx.createImageData(W, H);
+    for (let i = 0; i < W * H; i++) colour(kind, i, base + i, img.data, 4 * i);
+    ctx.putImageData(img, 0, 0);
+    ctx.drawImage(overlays[kind], 0, 0);
+    ctx.fillStyle = 'rgba(0, 220, 255, 0.45)';
+    ctx.fillRect(view.cursor.x, 0, 1, H); ctx.fillRect(0, view.cursor.y, W, 1);
+  }
+}
+
+// ---------- cuts across the thickness ----------
+function drawCuts() {
+  const {W, H, L} = data, mid = (L - 1) >> 1, top = 3;
+  for (let kind = 0; kind < 3; kind++) for (const along of ['r', 'c']) {
+    const n = along === 'r' ? W : H, canvas = $('cut' + along + kind), set = kind === 0 ? data.clean : data.corr;
+    canvas.width = n; canvas.height = L + top; canvas.style.height = ((L + top) * view.cut) + 'px';
+    const ctx = canvas.getContext('2d'), img = ctx.createImageData(n, L + top), px = img.data;
+    for (let k = 0; k < n; k++) {
+      const i = along === 'r' ? view.cursor.y * W + k : k * W + view.cursor.x;
+      let label = set.known[i] ? [70, 74, 86] : [22, 28, 52];
+      if (set.candidate[i]) label = chosen.has(set.cell[i]) ? [255, 215, 0] : set.wrong[i] ? [255, 70, 60] : [60, 210, 120];
+      for (let y = 0; y < 2; y++) px.set([label[0], label[1], label[2], 255], 4 * (y * n + k));
+      px.set([11, 13, 18, 255], 4 * (2 * n + k));
+      for (let l = 0; l < L; l++) colour(kind, i, l * W * H + i, px, 4 * ((l + top) * n + k));
+    }
+    for (const [layer, tick] of [[mid, [255, 215, 0]], [view.layer, [0, 220, 255]]])
+      for (const k of [0, 1, 2, 3, n - 4, n - 3, n - 2, n - 1]) px.set([tick[0], tick[1], tick[2], 255], 4 * ((layer + top) * n + k));
+    ctx.putImageData(img, 0, 0);
+    ctx.fillStyle = 'rgba(0, 220, 255, 0.35)';
+    ctx.fillRect(along === 'r' ? view.cursor.x : view.cursor.y, 0, 1, L + top);
+  }
+}
+
+// ---------- the slab in 3D: ray marching through a 3D texture ----------
+const VERTEX = `#version 300 es
+in vec2 aPos; out vec2 vNdc;
+void main() { vNdc = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+const FRAGMENT = `#version 300 es
+precision highp float; precision highp sampler3D;
+in vec2 vNdc; out vec4 outColor;
+uniform sampler3D uVol; uniform sampler2D uMask;
+uniform vec3 uSize, uLo, uHi, uRight, uUp, uFwd;
+uniform float uAspect, uZoom, uDensity, uThr, uTint, uGain, uDt, uVox, uLayers;
+uniform int uMode, uOnlyExt, uMid;
+void main() {
+  vec3 bg = mix(vec3(0.04, 0.05, 0.07), vec3(0.08, 0.09, 0.13), vNdc.y * 0.5 + 0.5);
+  vec3 o = (vNdc.x * uAspect * uRight + vNdc.y * uUp) * (0.6 / uZoom) - uFwd * 8.0;
+  vec3 d = uFwd + vec3(1.0e-6, 1.3e-6, 0.7e-6);
+  vec3 t0 = ((uLo - 0.5) * uSize - o) / d, t1 = ((uHi - 0.5) * uSize - o) / d;
+  vec3 ts = min(t0, t1), tb = max(t0, t1);
+  float tn = max(max(ts.x, ts.y), ts.z), tf = min(min(tb.x, tb.y), tb.z);
+  if (tn >= tf) { outColor = vec4(bg, 1.0); return; }
+  float shade = (ts.z >= ts.x && ts.z >= ts.y) ? 1.0 : (ts.y >= ts.x ? 0.8 : 0.64);  // the face the ray enters by
+  vec4 acc = vec4(0.0);
+  float t = tn + uDt * 0.5;
+  for (int i = 0; i < 1600; i++) {
+    if (t >= tf || acc.a > 0.985) break;
+    vec3 tc = (o + d * t) / uSize + 0.5;
+    vec4 m = texture(uMask, tc.xy);
+    if (m.r > 0.5 && (uOnlyExt == 0 || m.g > 0.5)) {
+      float v = texture(uVol, tc).r, a, density = uDensity; vec3 c;
+      if (uMode == 0) { a = uThr <= 0.0 ? 1.0 : smoothstep(uThr, uThr + 0.06, v); c = vec3(v); }
+      else {
+        float s = (v - 128.0 / 255.0) * 2.0 * uGain, k = clamp(abs(s), 0.0, 1.0);
+        // Voxels that did not change stay a faint haze, so the slab's shape is seen around the changed ones.
+        if (k < 0.08) { a = 1.0; density = 0.0012; c = vec3(0.5); }
+        else { a = k; c = (s > 0.0 ? vec3(1.0, 0.32, 0.25) : vec3(0.3, 0.55, 1.0)) * (0.45 + 0.55 * k); }
+      }
+      if (m.g > 0.5) c = mix(c, m.b > 0.5 ? vec3(1.0, 0.27, 0.22) : vec3(0.2, 0.85, 0.45), uTint);
+      if (m.a > 0.5) c = mix(c, vec3(1.0, 0.85, 0.1), 0.4);
+      if (uMid == 1 && abs(tc.z - 0.5) * uLayers < 0.5) { c = mix(c, vec3(1.0, 0.85, 0.2), 0.55); a = max(a, 0.5); density = max(density, 0.5); }
+      float al = 1.0 - exp(-density * a * uVox);
+      acc.rgb += (1.0 - acc.a) * al * c * shade; acc.a += (1.0 - acc.a) * al;
+    }
+    t += uDt;
+  }
+  outColor = vec4(acc.rgb + (1.0 - acc.a) * bg, 1.0);
+}`;
+class Volume {
+  constructor(canvas, mode) {
+    this.canvas = canvas; this.mode = mode;
+    const gl = this.gl = canvas.getContext('webgl2', {antialias: false, preserveDrawingBuffer: true});
+    if (!gl) return;
+    const compile = (type, source) => {
+      const shader = gl.createShader(type); gl.shaderSource(shader, source); gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+      return shader;
+    };
+    const program = this.program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX)); gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAGMENT));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const at = gl.getAttribLocation(program, 'aPos'); gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    this.volume = gl.createTexture(); this.mask = gl.createTexture();
+    this.u = name => gl.getUniformLocation(program, name);
+  }
+  setData(voxels, mask, L, H, W) {
+    const gl = this.gl; if (!gl) return;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, this.volume);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, W, H, L, 0, gl.RED, gl.UNSIGNED_BYTE, voxels);
+    for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_3D, name, value);
+    this.setMask(mask, H, W);
+  }
+  setMask(mask, H, W) {
+    const gl = this.gl; if (!gl) return;
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.mask);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, mask);
+    for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
+      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, name, value);
+  }
+  draw(fine) {
+    const gl = this.gl; if (!gl || !data) return;
+    const {L, H, W} = data, big = Math.max(W, H), u = this.u, canvas = this.canvas;
+    const yaw = view.yaw * Math.PI / 180, tilt = view.tilt * Math.PI / 180;
+    const right = [Math.cos(yaw), Math.sin(yaw), 0], flat = [Math.sin(yaw), -Math.cos(yaw), 0];
+    const fwd = [Math.sin(tilt) * flat[0], Math.sin(tilt) * flat[1], Math.cos(tilt)];
+    const up = [Math.cos(tilt) * flat[0], Math.cos(tilt) * flat[1], -Math.sin(tilt)];
+    const mid = (L - 1) / 2, step = fine ? 0.5 : 1.25;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(this.program);
+    gl.uniform1i(u('uVol'), 0); gl.uniform1i(u('uMask'), 1);
+    gl.uniform3f(u('uSize'), W / big, H / big, L * view.zex / big);
+    gl.uniform3f(u('uLo'), 0, 0, (mid - view.keep) / L);
+    gl.uniform3f(u('uHi'), view.cutCol / 100, view.cutRow / 100, (mid + view.keep + 1) / L);
+    gl.uniform3fv(u('uRight'), right); gl.uniform3fv(u('uUp'), up); gl.uniform3fv(u('uFwd'), fwd);
+    gl.uniform1f(u('uAspect'), canvas.width / canvas.height); gl.uniform1f(u('uZoom'), view.zoom);
+    gl.uniform1f(u('uDensity'), 0.004 * Math.pow(10, view.opacity / 100 * 3.7));
+    gl.uniform1f(u('uThr'), this.mode ? 0 : view.threshold / 100); gl.uniform1f(u('uTint'), view.tint / 100 * (this.mode ? 0.5 : 1));
+    gl.uniform1f(u('uGain'), view.gain); gl.uniform1f(u('uDt'), step / big); gl.uniform1f(u('uVox'), step); gl.uniform1f(u('uLayers'), L);
+    gl.uniform1i(u('uMode'), this.mode); gl.uniform1i(u('uOnlyExt'), view.onlyExt ? 1 : 0); gl.uniform1i(u('uMid'), view.mid ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+}
+let volumes = [], fineTimer = 0;
+function maskOf(set, other) {
+  const {W, H} = data, out = new Uint8Array(4 * W * H);
+  for (let i = 0; i < W * H; i++) {
+    out[4 * i] = set.known[i] && (!other || other.known[i]) ? 255 : 0;
+    out[4 * i + 1] = set.candidate[i] ? 255 : 0; out[4 * i + 2] = set.wrong[i] ? 255 : 0;
+    out[4 * i + 3] = set.candidate[i] && chosen.has(set.cell[i]) ? 255 : 0;
+  }
+  return out;
+}
+function upload3D() {
+  if (!volumes.length) return;
+  const {L, H, W} = data;
+  volumes[0].setData(data.clean.slab, maskOf(data.clean), L, H, W);
+  volumes[1].setData(data.corr.slab, maskOf(data.corr), L, H, W);
+  volumes[2].setData(data.diffBytes, maskOf(data.corr, data.clean), L, H, W);
+}
+function uploadMasks() {
+  if (!volumes.length) return;
+  const {H, W} = data;
+  volumes[0].setMask(maskOf(data.clean), H, W); volumes[1].setMask(maskOf(data.corr), H, W); volumes[2].setMask(maskOf(data.corr, data.clean), H, W);
+}
+function draw3D(fine) {
+  if (!data) return;
+  for (const volume of volumes) volume.draw(fine);
+  clearTimeout(fineTimer);
+  if (!fine) fineTimer = setTimeout(() => draw3D(true), 180);
+}
+function drawAll() { buildOverlays(); drawLayers(); drawCuts(); showOutputs(); draw3D(true); }
+
+// ---------- pointing at the layer images ----------
+function pixelOf(canvas, event) {
+  const box = canvas.getBoundingClientRect();
+  return {x: clamp(Math.floor((event.clientX - box.left) / box.width * data.W), 0, data.W - 1),
+    y: clamp(Math.floor((event.clientY - box.top) / box.height * data.H), 0, data.H - 1)};
+}
+function showReadout(kind, p) {
+  const d = data, i = p.y * d.W + p.x, v = view.layer * d.W * d.H + i, set = kind === 0 ? d.clean : d.corr, c = set.cell[i];
+  let text = 'pixel row ' + p.y + ', column ' + p.x;
+  if (c >= 0) {
+    const r = Math.floor(c / d.grid[1]), col = c % d.grid[1];
+    text += ' · table square (row ' + (d.origin[0] + r) + ', column ' + (d.origin[1] + col) + ')';
+    text += set.candidate[i] ? (set.wrong[i] ? ' · candidate, labelled wrong' : ' · candidate, labelled right') : ' · current segment';
+  } else text += ' · no 3D point';
+  text += ' · values at this layer: clean ' + (d.clean.known[i] ? d.clean.slab[v] : '–') + ', corrupted ' + (d.corr.known[i] ? d.corr.slab[v] : '–') +
+    ', difference ' + (d.clean.known[i] && d.corr.known[i] ? fmt(d.diff[v], 0) : '–') + ' (of 255)';
+  $('readout').textContent = text;
+}
+function capture(canvas, event) { try { canvas.setPointerCapture(event.pointerId); } catch (e) { /* not a live pointer */ } }
+let painting = null;  // true adds candidates to the choice, false removes them, while the button is down
+function pick(kind, p) {
+  const set = kind === 0 ? data.clean : data.corr, i = p.y * data.W + p.x, c = set.cell[i];
+  if (c < 0 || !set.candidate[i]) return false;
+  if (painting === null) painting = !chosen.has(c);
+  if (painting === chosen.has(c)) return false;
+  painting ? chosen.add(c) : chosen.delete(c);
+  return true;
+}
+function wireImages() {
+  for (let kind = 0; kind < 3; kind++) {
+    const canvas = $('img' + kind);
+    canvas.addEventListener('pointerdown', e => {
+      if (!data) return;
+      capture(canvas, e); painting = null;
+      if (pick(kind, pixelOf(canvas, e))) { buildOverlays(); uploadMasks(); drawLayers(); drawCuts(); draw3D(false); } else painting = undefined;
+    });
+    canvas.addEventListener('pointermove', e => {
+      if (!data) return;
+      const p = pixelOf(canvas, e);
+      view.cursor = p; showReadout(kind, p);
+      if (e.buttons && painting !== undefined && painting !== null && pick(kind, p)) { buildOverlays(); uploadMasks(); draw3D(false); }
+      drawLayers(); drawCuts();
+    });
+    canvas.addEventListener('pointerup', () => { painting = null; writeHash(); });
+  }
+}
+function wire3D() {
+  ['gl0', 'gl1', 'gl2'].forEach((id, mode) => {
+    const canvas = $(id);
+    try { volumes.push(new Volume(canvas, mode === 2 ? 1 : 0)); } catch (e) { $('glNote').textContent = 'The 3D view could not start: ' + e.message; }
+    let last = null;
+    canvas.addEventListener('pointerdown', e => { capture(canvas, e); last = [e.clientX, e.clientY]; });
+    canvas.addEventListener('pointermove', e => {
+      if (!last) return;
+      view.yaw += (e.clientX - last[0]) * 0.4; view.tilt = clamp(view.tilt - (e.clientY - last[1]) * 0.4, 0, 120);
+      last = [e.clientX, e.clientY]; draw3D(false);
+    });
+    canvas.addEventListener('pointerup', () => { last = null; writeHash(); });
+    canvas.addEventListener('wheel', e => { e.preventDefault(); view.zoom = clamp(view.zoom * Math.exp(-e.deltaY * 0.0015), 0.3, 8); draw3D(false); }, {passive: false});
+  });
+  if (volumes.length && !volumes[0].gl) $('glNote').textContent = 'This browser has no WebGL 2, so the 3D view is not shown.';
+}
+
+// ---------- controls ----------
+function cellsOfChoice() {
+  const cols = data.grid[1];
+  return [...chosen].sort((a, b) => a - b).map(c => [data.origin[0] + Math.floor(c / cols), data.origin[1] + (c % cols)]);
+}
+function stepFromControls(cells) { return {kind: view.kind, amount: +view.amount, vary: +view.vary, least: +view.least, seed: 0, cells}; }
+let liveTimer = 0;
+function liveUpdate() {
+  // Only a step of the kind the controls show is updated: after choosing another kind, the sliders prepare a new step.
+  if (!view.live || !state.steps.length || state.steps[state.steps.length - 1].kind !== view.kind) return;
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(() => change(() => { const last = state.steps.length - 1; state.steps[last] = stepFromControls(state.steps[last].cells); }), 120);
+}
+function newSample(edit) { change(() => { edit(); state.steps = []; }); }
+function wireControls() {
+  $('random').onclick = () => newSample(() => { state.place = {seed: Math.floor(Math.random() * 100000)}; });
+  $('seed').onchange = () => newSample(() => { state.place = {seed: +$('seed').value || 0}; });
+  $('go').onclick = () => newSample(() => { state.place = {row: +$('row').value, col: +$('col').value}; });
+  $('map').onclick = e => {
+    const box = $('map').getBoundingClientRect();
+    const row = Math.floor((e.clientY - box.top) / box.height * segment.shape[0]), col = Math.floor((e.clientX - box.left) / box.width * segment.shape[1]);
+    newSample(() => { state.place = {row, col}; });
+  };
+  $('side').onchange = () => newSample(() => { state.extension.side = $('side').value; });
+  $('width').oninput = () => { state.extension.width = +$('width').value; showOutputs(); };
+  $('width').onchange = () => newSample(() => {});
+  $('ragged').oninput = () => { state.extension.ragged = +$('ragged').value; showOutputs(); };
+  $('ragged').onchange = () => newSample(() => {});
+  $('extSeed').onchange = () => newSample(() => { state.extension.seed = +$('extSeed').value || 0; });
+  $('square').onchange = () => newSample(() => { state.extension.square = $('square').checked; });
+  $('image').onchange = () => change(() => { state.image = $('image').value; });
+  $('layers').onchange = () => change(() => { state.layers = clamp((+$('layers').value || 1) | 1, 1, 65); view.layer = -1; view.keep = -1; });
+  $('spacing').onchange = () => change(() => { state.spacing = +$('spacing').value || 1; });
+  $('displace').oninput = () => { state.displace.size = +$('displace').value; showOutputs(); };
+  $('displace').onchange = () => change(() => {});
+
+  $('kind').onchange = () => { view.kind = $('kind').value; view.amount = KINDS[view.kind].start; syncControls(); };
+  $('amount').oninput = () => { view.amount = +$('amount').value; showOutputs(); liveUpdate(); };
+  $('vary').oninput = () => { view.vary = +$('vary').value; showOutputs(); liveUpdate(); };
+  $('least').onchange = () => { view.least = +$('least').value || 0; liveUpdate(); };
+  $('live').onchange = () => { view.live = $('live').checked; };
+  $('apply').onclick = () => { if (data) change(() => state.steps.push(stepFromControls(cellsOfChoice()))); };
+  $('all').onclick = () => { if (!data) return; data.corr.candidate.forEach((on, i) => { if (on) chosen.add(data.corr.cell[i]); }); uploadMasks(); drawAll(); };
+  $('none').onclick = () => { chosen.clear(); if (data) { uploadMasks(); drawAll(); } };
+  $('undo').onclick = () => { if (state.steps.length) change(() => state.steps.pop()); };
+  $('reset').onclick = () => { if (state.steps.length) change(() => { state.steps = []; }); };
+
+  const redraw = {layer: () => { drawLayers(); drawCuts(); }, gain: () => { drawLayers(); drawCuts(); draw3D(false); }, cut: drawCuts};
+  for (const id of ['layer', 'gain', 'cut', 'keep', 'zex', 'opacity', 'threshold', 'tint', 'cutRow', 'cutCol'])
+    $(id).oninput = () => { view[id] = +$(id).value; showOutputs(); if (data) (redraw[id] || (() => draw3D(false)))(); };
+  for (const id of ['layer', 'gain', 'cut', 'keep', 'zex', 'opacity', 'threshold', 'tint', 'cutRow', 'cutCol']) $(id).onchange = writeHash;
+  for (const id of ['lines', 'labels', 'onlyExt', 'mid']) $(id).onchange = () => { view[id] = $(id).checked; if (data) drawAll(); writeHash(); };
+  const set = (values) => { Object.assign(view, values); syncControls(); if (data) drawAll(); writeHash(); };
+  $('middle').onclick = () => data && set({layer: (data.L - 1) >> 1});
+  $('keepMid').onclick = () => set({keep: 0});
+  $('keepAll').onclick = () => data && set({keep: (data.L - 1) >> 1});
+  $('cutCursor').onclick = () => data && set({cutRow: Math.max(1, Math.round((view.cursor.y + 1) / data.H * 100)), cutCol: Math.max(1, Math.round((view.cursor.x + 1) / data.W * 100))});
+  $('cutNone').onclick = () => set({cutRow: 100, cutCol: 100});
+  $('resetView').onclick = () => set({yaw: -35, tilt: 60, zoom: 1});
+}
+
+async function start() {
+  readHash(); wireControls(); wireImages(); wire3D(); syncControls();
+  try {
+    segment = await (await fetch('/api/segment')).json();
+    $('segname').textContent = 'Segment ' + segment.name + ' · table of ' + segment.shape[0] + ' × ' + segment.shape[1] + ' points, about ' + segment.spacing.toFixed(0) + ' voxels apart';
+    drawMap();
+  } catch (e) { setStatus('the server did not answer: ' + e, true); return; }
+  refresh();
+}
+start();
+</script>
+</body>
+</html>
