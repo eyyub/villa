@@ -239,6 +239,251 @@ example.sample          # what it was made from, with its recipe and its labels 
   about 20 ms an example for `"cells"` and 50 ms for `"scale"`; the first read
   of a place downloads).
 
+### Dataset
+
+`dataset.py` gives the examples as a torch dataset, made on the fly:
+
+```python
+from vesuvius.surface_verifier import find_segment
+from vesuvius.surface_verifier.dataset import ExampleDataset, SegmentSource, example_loader
+from vesuvius.surface_verifier.examples import ExampleSettings
+
+offsets = tuple(float(v) for v in range(-16, 17))                      # 33 layers, 1 voxel apart
+sources = [SegmentSource(find_segment("PHerc0172", segment_id), offsets=offsets, cache_dir="~/vcr_cache")
+           for segment_id in segment_ids]
+dataset = ExampleDataset(sources, ExampleSettings(image="cells"), length=10_000, seed=0)
+for batch in example_loader(dataset, batch_size=16, num_workers=8):
+    batch["image"]            # (16, 33, 240, 240) float32: the slabs; image[:, None] for a 3D convolution
+    batch["candidate"]        # (16, 240, 240) bool, with "known", "wrong" and "cell" (int64) per pixel
+    batch["cell_candidate"]   # (16, 12, 12) bool, with "cell_known" and "cell_wrong": one element per grid cell
+    batch["corrupted"]        # (16,) bool
+```
+
+* A batch is a dict; the module's docstring lists every entry. `image` holds the
+  CT values as stored (0 to 255 for an 8-bit scan) and the settings' `fill`
+  where `known` is False. With `image="scale"` the per-cell masks are absent.
+* **Example `index` depends on the dataset's `seed` and on `index` only**, so the
+  same dataset gives the same examples whatever the number of workers, the
+  batch size or the order. A validation set is a dataset with its own seed.
+* Each process opens the segments it reads (`SegmentSource.open`); the segments
+  of one scroll share one CT pyramid and its caches in a process.
+  `memory_cache_bytes` (512 MiB by default) is per process and per scroll.
+* A `Source` is anything picklable with `open() -> (MeshPatch, renderer)`, a
+  `scroll` name and `weight()` (its number of vertices); with `renderer()` too,
+  the CT can be read without the surface in memory.
+* A batch also has `grid`, the rows and columns of cells of each example's
+  block, and `origin`, its first vertex: cell number `n` is cell
+  `(n // cols, n % cols)` of the block.
+* **Several scrolls, one held out.** `catalog_sources(["PHerc0172", "PHercParis4"],
+  per_scroll=2, offsets=offsets)` lists segments of the catalog's scrolls, and
+  `hold_out(sources, "PHerc0814")` gives the sources to train on and those of the
+  scroll kept unseen. Every batch names the `scroll` and the `segment` of each
+  example. With `balance="scroll"` (the default) every scroll is drawn as often
+  as another, and within a scroll a segment in proportion to its vertices;
+  `balance="points"` draws every vertex of every segment as often as another.
+* A segment is opened in a process when an example is first drawn from it, and a
+  process keeps at most `opened` (16) of them.
+* The CT chunks must be on local disk (`cache_dir`) for this to be fast: the
+  first read of a place downloads them. Two things avoid reading the CT again
+  and again. **`StreamDataset(sources, settings, length=, places=512, reuse=32,
+  blocks_dir=)`** gives examples without end (one for every `index >= 0`) and
+  makes `reuse` of them from every block it reads, each with its own
+  extension, corruption and augmentations; `places` blocks are in use at a
+  time, and the sampler `Onward(length)` gives a loader the next `length`
+  indices on every pass. **`store_examples(dataset, folder)`** writes the
+  examples of a dataset to files once and **`StoredDataset(folder)`** gives
+  them back with the same batch layout, without the CT or the surfaces: this
+  is for sets that must be the same every time. `example_loader` takes any of
+  the three.
+* An item that fails (a read from the network) is made again up to twice
+  before the error is raised.
+
+### Network, training and evaluation
+
+`model.py`, `metrics.py` and `train.py` train a network on those batches:
+
+```bash
+# Check that the whole chain can learn: fit one example until its loss is zero.
+python -m vesuvius.surface_verifier train --scrolls PHerc0172 --per-scroll 1 \
+    --overfit 1 --first 54 --out runs/overfit
+# Train on three scrolls and evaluate on a fourth that training never shows.
+python -m vesuvius.surface_verifier train --scrolls PHerc0172 PHercParis4 PHerc0139 \
+    --held-out PHerc0814 --per-scroll 2 --length 2048 --evaluation-length 256 --epochs 10 --out runs/first
+```
+
+With scans read from the network, reading the CT is what takes the time, and
+the rest of an example is geometry. So the recommended way stores what is slow,
+once, and makes the rest while training (`blocks.py`):
+
+```bash
+# Blocks of the segments with the scan around them: clean, one file each. Resumable; a larger --length adds blocks.
+python -m vesuvius.surface_verifier blocks --scrolls PHercParis4 PHerc0172 PHerc0139 --held-out PHerc0814 \
+    --per-scroll 100 --length 16000 --evaluation-length 400 --threads 6 --out stored/blocks
+# Train from them without the network: any corruption, either image, any number of examples per block.
+python -m vesuvius.surface_verifier train --blocks stored/blocks --image cells --length 20000 \
+    --evaluation-length 512 --epochs 30 --workers 8 --out runs/cells
+python -m vesuvius.surface_verifier train --blocks stored/blocks --image scale ... --out runs/scale
+```
+
+* A block file holds the block's vertices and the level-0 voxels within
+  `--reach` (32) voxels of them, in bricks of 32 voxels a side: about 24 MB.
+  Reading one block from a remote scan takes its chunks, 40 to 100 MB.
+* `blocks --threads N` (6) draws the blocks in one process, so each segment is
+  in memory once, and reads the scan and writes the files on `N` threads
+  (measured: 5 to 6 GB of memory with `--opened 6` segments open at a time).
+  `--workers N` uses `N` processes instead; each opens its own segments, so
+  the memory grows with `N`.
+* `BlockDataset` makes the examples and `BlockLoader` the training batches.
+  Reading the file of a block is what takes the time (on a hard disk about one
+  block a second, whatever the number of processes), so a worker makes
+  `--reuse` (32) examples from a block each time it reads it, each with its own
+  extension, corruption and augmentation. `--mixed` (128) examples wait in
+  memory and every batch is drawn from them at random, so a batch shows several
+  blocks. The blocks come in a new order each time all were used, and no
+  example comes twice.
+* The image values are those the segment's renderer reads from the scan
+  (compared on real blocks: at most 0.0001 apart). An example that would read
+  a voxel that is not stored is drawn again, so the largest corruptions are a
+  little rarer (about 3 examples in 100 were outside the stored scan when
+  measured).
+* A block whose vertices lie where the scan is 0 (more than `--max-empty` of
+  them) is not stored: some segments reach outside the scan they are paired
+  with, and their examples would be images of nothing.
+* `--data-root` can point to a local copy of the surfaces alone (their
+  `.tifxyz` folders under the bucket's key layout): a surface is then read from
+  plain files, and the scan still from the network.
+* The two evaluation sets are blocks too (`seen`: other blocks of the training
+  scrolls; `held_out`), spread over all their blocks. The first run with given
+  `--image`, `--layers`, `--evaluation-length` and `--seed` makes their
+  examples and writes them under `stored/blocks/examples/` (uint8); every
+  evaluation after that reads those files.
+
+The older ways read the CT for every example. A run can store its two
+evaluation sets once and stream its training examples:
+
+```bash
+DATA="--scrolls PHercParis4 PHerc0172 PHerc0139 --held-out PHerc0814 --per-scroll 100"
+CACHE="--cache-dir /path/on/a/linux/disk/surface_verifier_cache --cache-max-gb 12"
+# The two evaluation sets, written once as files (--length 0: no training set).
+python -m vesuvius.surface_verifier store $DATA $CACHE --length 0 --evaluation-length 512 --out stored/eval
+# Training examples without end: 32 from every block read, each with its own corruption.
+python -m vesuvius.surface_verifier train $DATA $CACHE --stored-evaluation stored/eval \
+    --reuse 32 --places 512 --length 10000 --epochs 60 --out runs/long
+```
+
+* **`--reuse N`** makes the training set a `StreamDataset` (see `dataset.py`):
+  `--places` blocks are in use at a time, each gives `N` examples with their own
+  extension, corruption and augmentations, and is then replaced by a new one.
+  An epoch is `--length` examples and no epoch repeats an example, so about
+  `length / N` blocks are read from the CT per epoch, and the cache only needs
+  room for the chunks of `--places` blocks (about 11 MB a block with 33
+  layers, measured). The worker processes share the blocks they draw through
+  the folder `blocks` of the run, so each opens few segments.
+* **`store`** makes one example of every segment first and leaves out the
+  segments that fail, then writes each set to a folder, one compressed file an
+  example (about 1 MB with 33 layers of 240 × 240, stored as `uint8`: every CT
+  value is rounded to a whole level; `--dtype float32` stores them as they
+  are). A run that stopped goes on where it was. `train --stored-evaluation`
+  reads the two evaluation sets from there and trains on the segments that
+  were kept; `train --stored FOLDER` also reads its training set from there
+  (`store --length N`), with no CT at all, and then repeats those `N` examples
+  every epoch.
+
+* **`CandidateNet`** gives one logit per candidate; its sigmoid is the
+  probability that the candidate is **correct**: the correct candidates are
+  the positive labels, the wrong ones (those a corruption moved) the negative
+  labels. The layers of the slab are the
+  channels of 2D convolutions (a small residual network, group normalisation);
+  the network's features are averaged over the pixels of each candidate, so it
+  serves both ways of drawing the image. It reads each slab with mean 0 and
+  standard deviation 1 over its known pixels, and `known` and `candidate` as two
+  more channels (`inputs_of`).
+* **`train --every_square`** trains a network that has no candidates: it does
+  not see which squares are the extension, gives a probability for every
+  square that has a surface (those of the current segment too), and its loss
+  is over all of them. A square a corruption moved is the negative label and
+  every other square the positive one (`every_square(batch)` replaces the
+  batch's `candidate` by its `known`; the option is stored in the checkpoint).
+  Far fewer of its squares are negative (about 1 in 10 when measured, against
+  nearly half of the candidates), so compare the two kinds of network on the
+  area under the ROC curve and not on a share rejected at one threshold.
+* **`train --blocks ... --anywhere`** draws the extension anywhere in the block
+  and not at the end of the surface: a band (or one square's corners) with the
+  current segment on both sides (`draw_extension(anywhere=True)`). Where a
+  square lies in the image then says little about whether it can be wrong,
+  which matters for a network trained with `--every_square`: with the
+  extension at the end of the surface it can score well by finding the end of
+  the surface. The evaluation examples of such a run are stored in their own
+  folder (`..._anywhere`).
+* `candidates_of(cell, candidate)` lists the candidates of a batch (by example,
+  then by cell number) and `labels_of(batch)` their labels in that order
+  (True: correct).
+* `loss_of` is the binary cross-entropy averaged over the candidates of a batch.
+* **`evaluate(model, batches)`** accepts a candidate when its probability is
+  above a threshold and rejects it otherwise. It gives, per candidate and per
+  example (an example scores as its lowest candidate, and is correct when all
+  its candidates are): the accuracy, the precision (share of accepted that are
+  correct), the recall (share of correct that are accepted), the specificity
+  (share of wrong that are rejected), F1, the area under the ROC curve and the
+  average precision (`metrics.py`, exact with ties). It also gives the share
+  of wrong candidates rejected for each kind of corruption, and the share of
+  correct candidates rejected in clean and in corrupted examples. `extension`
+  holds the per-candidate measures over the squares of the extension alone:
+  the same as `candidate` for a normal network, and what compares a network
+  trained with `--every_square` with one.
+* `fit` trains and evaluates every epoch on each named loader; with `out_dir` it
+  writes `history.jsonl` (one record per epoch), `model.pt` (the last epoch;
+  `load` reads it) and `best.pt` (the epoch with the lowest loss on `seen`).
+  `--log-every N` also prints the loss every `N` batches.
+  `overfit` fits one batch and returns its loss per step.
+* `datasets_of(sources, held_out, ...)` makes the three datasets of a run:
+  `train`, `seen` (other draws from the scrolls trained on; they can show places
+  that training shows too) and `held_out` (the scroll no training example shows).
+* `train` keeps the CT chunks it reads in `~/.cache/vesuvius/surface_verifier_training`,
+  at most `--cache-max-gb` of them (20 by default): the first epoch downloads
+  them, the next ones read the disk. A training set whose chunks do not fit
+  under the cap downloads the dropped ones again in every epoch, so check the
+  free space of the disk and size the cap and `--length` together.
+* The disk cache must be on a file system where several processes can share a
+  SQLite database (the reader keeps one in it). On a Windows drive mounted in
+  WSL (`/mnt/d/...`), worker processes fail with `database is locked`: there,
+  use `--workers 0`, or put the cache on a Linux file system (`/dev/shm` is
+  RAM: a cache there counts against the memory of the machine). The surfaces
+  of the segments are kept in the same cache.
+
+### Scoring a tracer's candidates
+
+`judge.py` is what a tracer calls with a trained network:
+
+```python
+from vesuvius.surface_verifier.geometry import MeshPatch
+from vesuvius.surface_verifier.judge import Judge
+from vesuvius.surface_verifier.render import Renderer, RenderSettings
+from vesuvius.surface_verifier.sample import Sample
+
+judge = Judge.from_run("runs/scale")                          # the folder of a `train` run; best.pt: checkpoint="best.pt"
+renderer = Renderer(volume, RenderSettings(offsets=judge.offsets))   # the layers the network was trained on
+half = judge.half(spacing)                                    # vertices each way around the place to judge
+patch = MeshPatch(xyz=xyz, valid=valid, scale=(1 / spacing, 1 / spacing))   # (2 * half + 1) vertices a side
+sample = Sample.from_patch(patch, current, extension)         # two masks over the vertices
+for (row, col), probability in judge(sample, renderer).items():
+    ...                                                       # the candidate with corners (row, col) to (row + 1, col + 1)
+```
+
+* `xyz` are the vertices (rows, cols, 3) as x, y, z in voxels of the scan's level 0, in the grid the
+  tracer builds, `valid` those that exist, `current` the ones already decided
+  and `extension` the ones proposed. `spacing` is the distance between
+  neighbouring vertices in voxels; the networks so far were trained on segments
+  with 20.
+* The image is centred on the middle vertex of the patch, so cut the patch
+  around the place to judge. A candidate the image does not show gets no
+  answer, and the answer is empty where the surface cannot be laid flat.
+* The probability is that of being **correct**. The training examples had an
+  extension of 1 to 4 squares next to a current segment, corrupted by `Hinge`,
+  `Shift` or `Stretch`; a candidate that looks unlike those is outside what
+  the network was trained on. `Stretch` leaves the squares on the sheet and is
+  not detected: check the distances between vertices instead.
+
 ### Trying corruptions by hand
 
 `corrupt` serves a local web page for applying corruptions to chosen candidates
@@ -275,6 +520,31 @@ candidates)` in `corruptions.py` is what applies a corruption to chosen
 candidates, and `direction=1` or `-1` on a corruption fixes the side its amount
 is drawn on.
 
+### Looking at the network's predictions
+
+With `--run`, the same site has a second page, `/predictions`:
+
+```bash
+python -m vesuvius.surface_verifier corrupt --scroll PHerc0172 --segment 20250917143559 --run runs/first
+# then open http://127.0.0.1:8765/predictions
+```
+
+It takes examples of the run's three datasets (`train`, `seen`, `held_out`),
+rebuilt as the run made them (`load_run` reads `run.json` and `model.pt`), and
+shows each one twice: with the labels of its candidates (green border: correct,
+red border: wrong), and with the network's score in every candidate (the
+probability that it is correct, as a colour and as a number). A threshold
+slider says which candidates are accepted, and the scores whose decision is
+not the label are written in yellow. Above the examples are the counts over
+those shown, the area under the ROC curve and the histogram of the scores of
+the correct and of the wrong candidates. Examples can be all, clean, corrupted
+or those with both labels, in index order or the highest loss first, and any
+layer of the slab can be shown. `prediction_app.py` makes what the page shows
+and `prediction_app.html` is the page.
+
+Do not open this page while a `train` command is using the same disk cache on
+a Windows drive mounted in WSL: two processes cannot share it there.
+
 ## Command line
 
 ```bash
@@ -284,6 +554,7 @@ python -m vesuvius.surface_verifier render --scroll PHerc0172 --segment 20250917
     --region 6000,6000,512,512 --offsets=-8:8:2 --cache-dir ~/vcr_cache --out renders/
 python -m vesuvius.surface_verifier view --scroll PHerc0172 --segment 20250917143559   # napari, see Viewer
 python -m vesuvius.surface_verifier corrupt --scroll PHerc0172 --segment 20250917143559   # web page, see Trying corruptions by hand
+python -m vesuvius.surface_verifier train --scrolls PHerc0172 PHercParis4 --held-out PHerc0814 --out runs/first   # see Network, training and evaluation
 ```
 
 `render` writes one windowed PNG per layer, `render.json` (selection, region,
@@ -401,7 +672,7 @@ pytest tests/surface_verifier                 # offline: synthetic volume with k
 pytest tests/surface_verifier -m network      # streams a published PHerc0172 segment
 ```
 
-The sample and corruption tests skip without torch (the `models` extra).
+The sample, corruption, example, dataset and web page tests skip without torch (the `models` extra).
 
 The offline tests render a plane through a volume whose values are linear in x,
 so every sampled value, layer direction, pyramid level, tile seam and hole is

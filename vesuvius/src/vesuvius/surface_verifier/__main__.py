@@ -1,4 +1,4 @@
-"""Command line: list segments, render flattened CT layers, open the viewer, or try corruptions.
+"""Command line: list segments, render flattened CT layers, open the viewer, try corruptions, or train.
 
     python -m vesuvius.surface_verifier list --scroll PHerc0172
     python -m vesuvius.surface_verifier info --scroll PHerc0172 --segment 20250917143559
@@ -8,6 +8,8 @@
         (napari; install the 'gui' extra)
     python -m vesuvius.surface_verifier corrupt --scroll PHerc0172 --segment 20250917143559
         (a local web page; install the 'models' extra)
+    python -m vesuvius.surface_verifier train --scrolls PHerc0172 PHercParis4 --held-out PHerc0814 --out runs/first
+        (trains the network that scores candidates; install the 'models' extra)
 
 A segment is selected from the Open Data catalog (``--scroll``/``--segment``,
 optionally ``--volume``) or by paths (``--surface`` and ``--volume-path``).
@@ -187,15 +189,51 @@ def cmd_corrupt(args) -> None:
         def renderer_for(offsets: tuple[float, ...]) -> Renderer:
             return Renderer(segment.volume, RenderSettings(offsets=offsets, interpolation=args.interpolation))
 
-        server = serve(CorruptionApp(patch, renderer_for, name=segment.ref.name), args.host, args.port)
+        predictions = None
+        if args.run:
+            from .prediction_app import PredictionApp
+
+            predictions = PredictionApp.from_run(
+                args.run, checkpoint=args.checkpoint, cache_dir=str(training_cache_dir()),
+                cache_max_bytes=int(VIEW_CACHE_GB * (1 << 30)), offline=args.offline,
+            )
+        server = serve(CorruptionApp(patch, renderer_for, name=segment.ref.name), args.host, args.port, predictions=predictions)
         host, port = server.server_address[:2]
         print(f"corruption page for {segment.ref.name}: http://{host}:{port}/   (Ctrl+C stops it)", flush=True)
+        if predictions is not None:
+            print(f"predictions of {args.run}: http://{host}:{port}/predictions", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
             server.server_close()
+
+
+def training_cache_dir() -> Path:
+    """The disk cache of ``train``, beside the viewer's, so that viewing does not drop the chunks of a training set."""
+    return default_cache_dir().with_name("surface_verifier_training")
+
+
+def cmd_train(args) -> None:
+    if args.cache_dir is None:
+        args.cache_dir = str(training_cache_dir())
+    print(f"disk cache: {args.cache_dir}, at most {args.cache_max_gb:g} GiB", flush=True)
+    from .train import run  # needs torch
+
+    run(args)
+
+
+def cmd_store(args) -> None:
+    from .train import run_store  # needs torch
+
+    run_store(args)
+
+
+def cmd_blocks(args) -> None:
+    from .train import run_blocks  # needs torch
+
+    run_blocks(args)
 
 
 def cmd_view(args) -> None:
@@ -266,7 +304,119 @@ def build_parser() -> HyphenUnderscoreParser:
     p.add_argument("--port", type=int, default=8765, help="port to serve on (0 picks a free one)")
     p.add_argument("--interpolation", choices=("bicubic", "linear"), default="bicubic")
     p.add_argument("--no_disk_cache", action="store_true", help="keep fetched chunks in memory only")
+    p.add_argument("--run", help="folder of a `train` run: adds the page /predictions, examples with the network's scores")
+    p.add_argument("--checkpoint", default="model.pt", help="the run's network to show: model.pt (last epoch) or best.pt")
     p.set_defaults(func=cmd_corrupt)
+
+    p = sub.add_parser("train", help="train the network that scores candidates, with one scroll held out (needs the 'models' extra)")
+    p.add_argument("--scrolls", nargs="+", help="catalog scroll ids to draw examples from")
+    p.add_argument("--stored", help="folder written by `store`: train on its examples instead of reading the CT (then --scrolls, "
+                                    "--held_out, --image, --layers and the lengths are those of the folder)")
+    p.add_argument("--stored_evaluation", help="folder written by `store` with the same scrolls: its two evaluation sets are used, "
+                                               "and only the training examples read the CT")
+    p.add_argument("--blocks", help="folder written by `blocks`: examples are made from its stored blocks, without the network, with "
+                                    "--image, --layers, --length (examples a pass), --evaluation_length and --reuse (examples made from a block "
+                                    "each time its file is read; 32 if not given) and --mixed; --scrolls and --held_out are those of the folder")
+    p.add_argument("--train_blocks", type=int, help="with --blocks: only the first this many training blocks (default: all stored)")
+    p.add_argument("--mixed", type=int, default=128, help="with --blocks: examples waiting in memory that each batch is drawn from, "
+                                                          "so that a batch shows several blocks (default 128; 8 MB each with 33 layers)")
+    p.add_argument("--reuse", type=int, default=1, help="above 1: training examples without end, this many made from each block read "
+                                                        "from the CT, each with its own corruption; no epoch repeats an example (see StreamDataset)")
+    p.add_argument("--places", type=int, default=512, help="with --reuse: blocks in use at a time; the disk cache must hold their chunks")
+    p.add_argument("--opened", type=int, default=4, help="with --reuse: segments each data process keeps open (about 30 bytes of RAM a "
+                                                         "vertex); more of them with one process, so that large surfaces are not read again")
+    p.add_argument("--ahead", type=int, default=0, help="with --reuse: every data process reads in background threads the blocks of this "
+                                                        "many coming examples, so that training does not wait for downloads (see StreamDataset)")
+    p.add_argument("--memory_cache_gb", type=float, default=0.5, help="in-memory chunk cache per process and scroll (GiB)")
+    p.add_argument("--check_segments", action="store_true", help="first make one example of every segment and leave out those that fail")
+    p.add_argument("--held_out", help="catalog scroll id kept out of training and evaluated on")
+    p.add_argument("--per_scroll", type=int, default=2, help="segments taken of each scroll, the first in id order (default 2)")
+    p.add_argument("--image", choices=("cells", "scale"), default="cells", help="how the image is drawn (see ExampleSettings)")
+    p.add_argument("--layers", type=int, default=33, help="layers of the slab along the normal (odd; default 33)")
+    p.add_argument("--layer_spacing", type=float, default=1.0, help="voxels between layers")
+    p.add_argument("--balance", choices=("scroll", "points"), default="scroll", help="how often each segment is drawn (see ExampleDataset)")
+    p.add_argument("--length", type=int, default=512, help="training examples; every epoch shows the same ones")
+    p.add_argument("--evaluation_length", type=int, default=128, help="examples in each evaluation set")
+    p.add_argument("--batch_size", type=int, default=16)
+    p.add_argument("--workers", type=int, default=8, help="worker processes making examples")
+    p.add_argument("--epochs", type=int, default=5)
+    p.add_argument("--evaluate_every", type=int, default=1, help="epochs between evaluations")
+    p.add_argument("--log_every", type=int, default=0, help="also print the loss every that many batches (0: once per epoch)")
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--width", type=int, default=32, help="channels of the network's first stage")
+    p.add_argument("--every_square", action="store_true",
+                   help="no candidates: the network sees the slab and where there is a surface only, gives a probability for every "
+                        "square with a surface, and the loss is over all of them (a corrupted square is wrong, every other one correct)")
+    p.add_argument("--anywhere", action="store_true",
+                   help="with --blocks: the extension is drawn anywhere in the block, with the current segment on both sides of it, "
+                        "and not at the end of the surface")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", help="torch device (default: cuda when there is one)")
+    p.add_argument("--overfit", type=int, default=0, metavar="N",
+                   help="instead of training, fit the N examples from --first for --steps steps: a check that the chain can learn")
+    p.add_argument("--first", type=int, default=0, help="index of the first example for --overfit")
+    p.add_argument("--steps", type=int, default=300, help="steps for --overfit")
+    p.add_argument("--out", required=True, help="directory for the network and the measures")
+    p.add_argument("--data_root", help="local mirror of the Open Data bucket")
+    p.add_argument("--cache_dir", help="disk cache for remote chunks (default: ~/.cache/vesuvius/surface_verifier_training)")
+    p.add_argument("--cache_max_gb", type=float, default=VIEW_CACHE_GB,
+                   help="cap of the disk cache (GiB); oldest chunks go first, and are downloaded again when read (default 20)")
+    p.add_argument("--offline", action="store_true", help="read remote data from --cache_dir only")
+    p.set_defaults(func=cmd_train)
+
+    p = sub.add_parser("store", help="write training and evaluation examples to a folder once, for `train --stored` (needs the 'models' extra)")
+    p.add_argument("--scrolls", nargs="+", required=True, help="catalog scroll ids to train on")
+    p.add_argument("--held_out", required=True, help="catalog scroll id kept out of training and evaluated on")
+    p.add_argument("--per_scroll", type=int, default=2, help="segments taken of each scroll, the first in id order (default 2)")
+    p.add_argument("--image", choices=("cells", "scale"), default="cells", help="how the image is drawn (see ExampleSettings)")
+    p.add_argument("--layers", type=int, default=33, help="layers of the slab along the normal (odd; default 33)")
+    p.add_argument("--layer_spacing", type=float, default=1.0, help="voxels between layers")
+    p.add_argument("--balance", choices=("scroll", "points"), default="scroll", help="how often each segment is drawn (see ExampleDataset)")
+    p.add_argument("--length", type=int, required=True, help="training examples (0: only the two evaluation sets)")
+    p.add_argument("--evaluation_length", type=int, required=True, help="examples in each of the two evaluation sets")
+    p.add_argument("--dtype", choices=("uint8", "uint16", "float16", "float32"), default="uint8",
+                   help="how the slab is stored; uint8 and uint16 round every value to a whole level (default uint8)")
+    p.add_argument("--workers", type=int, default=8, help="worker processes making examples")
+    p.add_argument("--stored_evaluation", help="folder whose seen and held_out sets are stored already: only the training examples "
+                                                "are written, from the segments of those sets, without checking the segments again")
+    p.add_argument("--reuse", type=int, default=1, help="training examples made from each block, each with its own extension, "
+                                                         "corruption and augmentation (default 1: a new block for every example)")
+    p.add_argument("--places", type=int, default=1, help="with --reuse: blocks in use at the same time (default 1: the examples of "
+                                                         "a block are written one after another, while its chunks are in memory)")
+    p.add_argument("--ahead", type=int, default=0, help="with --reuse: examples ahead whose blocks are read in threads (default 0)")
+    p.add_argument("--opened", type=int, default=4, help="with --reuse: segments a process keeps open (default 4)")
+    p.add_argument("--memory_cache_gb", type=float, default=0.25, help="in-memory chunk cache per worker and scroll (GiB)")
+    p.add_argument("--cache_dir", help="disk cache for remote chunks and surfaces, shared by the workers (default: none); "
+                                       "on a file system where several processes can share an SQLite file, not a Windows drive in WSL")
+    p.add_argument("--cache_max_gb", type=float, help="cap of --cache_dir (GiB); oldest chunks go first")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--data_root", help="local mirror of the Open Data bucket")
+    p.add_argument("--out", required=True, help="folder for the examples; a run that stopped goes on where it was")
+    p.set_defaults(func=cmd_store)
+
+    p = sub.add_parser("blocks", help="store blocks of segments with the scan around them, once: examples are then made from them "
+                                      "without the network, with any corruption and either image (needs the 'models' extra)")
+    p.add_argument("--scrolls", nargs="+", required=True, help="catalog scroll ids to train on")
+    p.add_argument("--held_out", required=True, help="catalog scroll id kept out of training and evaluated on")
+    p.add_argument("--per_scroll", type=int, default=2, help="segments taken of each scroll, the first in id order (default 2)")
+    p.add_argument("--balance", choices=("scroll", "points"), default="scroll", help="how often each segment is drawn (see ExampleDataset)")
+    p.add_argument("--length", type=int, required=True, help="training blocks (places tried; those with no scan are skipped)")
+    p.add_argument("--evaluation_length", type=int, required=True, help="blocks tried for each of the two evaluation sets")
+    p.add_argument("--stored_evaluation", help="folder of stored evaluation sets: only their segments are used, and their numbers of "
+                                                "vertices are taken from it instead of reading every surface")
+    p.add_argument("--reach", type=int, default=32, help="voxels of scan kept around a block's vertices (default 32, the most)")
+    p.add_argument("--max_empty", type=float, default=0.1, help="a block is skipped when the scan is 0 at more than this share of "
+                                                                "its vertices (default 0.1)")
+    p.add_argument("--threads", type=int, default=6, help="threads reading the scan and writing blocks, while this process draws "
+                                                          "the blocks and so holds every segment once (default 6)")
+    p.add_argument("--workers", type=int, default=0, help="with --threads 0: worker processes that each draw and store their own "
+                                                          "blocks; each holds the segments it opens, which large segments make heavy")
+    p.add_argument("--opened", type=int, default=24, help="segments a process keeps open (default 24)")
+    p.add_argument("--memory_cache_gb", type=float, default=0.06, help="in-memory chunk cache per worker and scroll (GiB)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--data_root", help="local mirror of the Open Data bucket (for example of the surfaces alone)")
+    p.add_argument("--out", required=True, help="folder for the blocks; a run that stopped goes on where it was")
+    p.set_defaults(func=cmd_blocks)
     return parser
 
 

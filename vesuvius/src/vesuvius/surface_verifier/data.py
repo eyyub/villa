@@ -244,6 +244,20 @@ def _volume_options(cache_dir, memory_cache_bytes, offline, cache_max_bytes=None
     return options
 
 
+def open_volume(
+    ref: SegmentRef,
+    *,
+    data_root: str | os.PathLike[str] | None = None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    memory_cache_bytes: int = DEFAULT_MEMORY_CACHE_BYTES,
+    offline: bool = False,
+    cache_max_bytes: int | None = None,
+    threads: int | None = None,
+) -> ZarrGroup:
+    """The volume pyramid of ``ref`` alone, without reading its surface. The options are those of :func:`open_segment`."""
+    return open_group(localize(ref.volume_location, data_root), **_volume_options(cache_dir, memory_cache_bytes, offline, cache_max_bytes, threads))
+
+
 def open_segment(
     ref: SegmentRef,
     *,
@@ -253,22 +267,26 @@ def open_segment(
     offline: bool = False,
     cache_max_bytes: int | None = None,
     threads: int | None = None,
+    volume: ZarrGroup | None = None,
 ) -> SegmentData:
     """Read the surface and open the volume pyramid of ``ref``.
 
-    Remote volumes stream chunk by chunk; ``cache_dir`` keeps fetched chunks on disk
-    for later runs (at most ``cache_max_bytes`` of them, oldest dropped first), and
+    Remote volumes stream chunk by chunk; ``cache_dir`` keeps fetched chunks, and
+    the surface's files, on disk for later runs (at most ``cache_max_bytes`` of them, oldest dropped first), and
     ``offline=True`` then reads from that cache alone. ``memory_cache_bytes`` bounds
     the decoded chunks kept in memory, least recently used dropped first.
     ``threads`` is the reader's read/decode thread count (its default if ``None``).
+    ``volume`` is an already opened pyramid to use instead of opening one: the
+    segments of one scroll can share it, and its caches. Closing any of them
+    closes it.
     """
     surface_location = localize(ref.surface_location, data_root)
     volume_location = localize(ref.volume_location, data_root)
-    surface = tifxyz.read(surface_location)
+    options = _volume_options(cache_dir, memory_cache_bytes, offline, cache_max_bytes, threads)
+    surface = tifxyz.read(surface_location, **options)  # a surface is read whole: from the cache, far faster than from the network
     surface = _apply_affine(surface, ref.xyz_to_volume)
-    volume = open_group(
-        volume_location, **_volume_options(cache_dir, memory_cache_bytes, offline, cache_max_bytes, threads)
-    )
+    if volume is None:
+        volume = open_group(volume_location, **options)
     resolved = SegmentRef(
         surface_location=surface_location,
         volume_location=volume_location,

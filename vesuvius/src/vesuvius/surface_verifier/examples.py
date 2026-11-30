@@ -236,27 +236,51 @@ def example_of(sample: Sample, renderer: PointRenderer, settings: ExampleSetting
     )
 
 
+def segment_weights(patches: Sequence[MeshPatch]) -> torch.Tensor:
+    """How likely each segment is to be drawn for an example: its number of vertices."""
+    return torch.tensor([float(patch.valid.sum()) for patch in patches], dtype=torch.float64)
+
+
+PLACE_ATTEMPTS = 4  # with ``blocks``, attempts on one block before the next one is asked for
+
+
 def make_example(
     patches: Sequence[MeshPatch],
     renderers: Sequence[PointRenderer],
     generator: torch.Generator,
     settings: ExampleSettings = ExampleSettings(),
+    *,
+    weights: torch.Tensor | None = None,
+    blocks: Callable[[int], tuple[int, MeshPatch]] | None = None,
 ) -> Example:
     """One training example from the segments ``patches`` (whole grids), read with their ``renderers``.
 
     A segment is drawn in proportion to its number of vertices, so every part of
-    the surfaces is equally likely.
+    the surfaces is equally likely. ``weights`` is :func:`segment_weights` of
+    ``patches``, for a caller that makes many examples and counts them once.
+
+    With ``blocks``, the block is not drawn here: ``blocks(0)`` gives the
+    number of a segment and a block of it (see :func:`draw_block`), and only
+    the rest (the extension, the corruption, the augmentations) is drawn from
+    ``generator``. Calls with the same ``blocks`` and different ``generator``
+    give different examples of one block, which read the same part of the CT.
+    A block is tried :data:`PLACE_ATTEMPTS` times; then ``blocks(1)`` is, and
+    so on. ``patches`` is not read then.
     """
     if len(patches) != len(renderers) or not patches:
         raise ValueError("one renderer per segment is needed")
-    weights = torch.tensor([float(patch.valid.sum()) for patch in patches], dtype=torch.float64)
+    if weights is None and blocks is None:
+        weights = segment_weights(patches)
     corrupted = float(torch.rand((), generator=generator)) < settings.corrupted_share
-    for _ in range(settings.attempts):
-        which = int(torch.multinomial(weights, 1, generator=generator))
-        patch = patches[which]
-        half = block_half(settings, 1.0 / patch.scale[0])
+    for attempt in range(settings.attempts):
         try:
-            sample = draw_sample(draw_block(patch, generator, half=half), generator, **settings.extension)
+            if blocks is not None:
+                which, block = blocks(attempt // PLACE_ATTEMPTS)
+            else:
+                which = int(torch.multinomial(weights, 1, generator=generator))
+                patch = patches[which]
+                block = draw_block(patch, generator, half=block_half(settings, 1.0 / patch.scale[0]))
+            sample = draw_sample(block, generator, **settings.extension)
             if corrupted:
                 sample = settings.corruption(sample, generator)
             for change in settings.augmentations:

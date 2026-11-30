@@ -5,6 +5,15 @@ vertex grid (:mod:`.geometry`), and render CT layers along it with fixed setting
 (:mod:`.render`). :mod:`.frames` draws views of a flattened segment progressively
 in the background and :mod:`.viewer` shows them in napari, in 2D and 3D; the
 command line is ``python -m vesuvius.surface_verifier``.
+
+Training examples are made by modules that need torch and are imported by name:
+:mod:`.sample` (a current segment and an extension, whose grid cells are the
+candidates), :mod:`.corruptions`, :mod:`.examples` (the image, masks and labels
+of one example), :mod:`.dataset` (batches for training, from several scrolls),
+:mod:`.model` (the network: one probability per candidate), :mod:`.metrics` and
+:mod:`.train` (training and evaluation), and :mod:`.corruption_app` and
+:mod:`.prediction_app` (a local web site to try corruptions by hand and to look
+at the network's scores).
 """
 
 from .data import (

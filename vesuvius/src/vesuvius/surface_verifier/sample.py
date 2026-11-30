@@ -194,6 +194,7 @@ def extension_masks(
     width: int = 1,
     ragged: int = 0,
     square: bool = False,
+    beyond: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(current, extension)`` for an extension grown on ``side`` of the current segment.
 
@@ -217,6 +218,10 @@ def extension_masks(
     that is two vertices and one candidate; in a notch of a ragged border it can
     be one or three vertices, which then complete the neighbouring cells of the
     notch as well (up to four candidates).
+
+    ``beyond`` gives the current segment every other vertex of the grid, those
+    past the extension too: the extension is then a band (or one cell's
+    corners) inside the surface, with the current segment on both sides.
     """
     if side not in SIDES:
         raise ValueError(f"side must be one of {SIDES}, got {side!r}")
@@ -247,6 +252,8 @@ def extension_masks(
             pick = choices[_randint(generator, 0, len(choices) - 1)]
             cells[pick[0], pick[1]] = True
     extension = extension & corners_of(cells)
+    if beyond:
+        current = valid & ~extension
     if not current.any() or not extension.any():
         raise ValueError("no current segment or no extension: the grid has no vertices there")
     return current, extension
@@ -259,12 +266,19 @@ def draw_extension(
     start: int | None = None,
     max_width: int = 4,
     max_ragged: int = 1,
+    anywhere: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[str, dict[str, Any]]]:
     """Masks for an extension of a random shape on a random side, and the recipe step that describes it.
 
     The three shapes are drawn equally often, as the tracers in this repository
     produce all of them: ``"square"`` is one grid cell, ``"ragged"`` follows a
     ragged border, ``"strip"`` is whole rows or columns beyond a straight border.
+
+    With ``anywhere`` the extension is not at the end of the surface: its
+    border is drawn anywhere in the middle three fifths of the grid (``start``, when
+    not given) and the current segment is on both sides of it (``beyond`` of
+    :func:`extension_masks`). Where a vertex lies then says nothing about
+    whether it is an extension vertex.
     """
     shape = SHAPES[_randint(generator, 0, len(SHAPES) - 1)]
     values: dict[str, Any] = {
@@ -278,9 +292,14 @@ def draw_extension(
             "strip": 0,
         }[shape],
     }
+    if anywhere:  # drawn after the values above, which are the same with and without it
+        if start is None:
+            length = valid.shape[1] if values["side"] in ("right", "left") else valid.shape[0]
+            values["start"] = _randint(generator, length // 5, max(length // 5, length - length // 5 - values["width"]))
+        values["anywhere"] = True
     current, extension = extension_masks(
-        valid, generator, side=values["side"], start=start, width=values["width"], ragged=values["ragged"],
-        square=shape == "square",
+        valid, generator, side=values["side"], start=values["start"], width=values["width"], ragged=values["ragged"],
+        square=shape == "square", beyond=anywhere,
     )
     return current, extension, ("extension", values)
 

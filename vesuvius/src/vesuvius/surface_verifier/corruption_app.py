@@ -36,6 +36,7 @@ from .render import DisplayWindow
 from .sample import Sample, extension_masks
 
 PAGE = Path(__file__).with_name("corruption_app.html")
+NO_RUN = "no training run was given: start the site with --run and the folder of a run of the train command"
 MAX_LAYERS = 65
 
 # The two ways of drawing the image, both 240 x 240 pixels (see ExampleSettings).
@@ -220,7 +221,10 @@ class CorruptionApp:
         }
 
 
-def make_handler(app: CorruptionApp) -> type[BaseHTTPRequestHandler]:
+def make_handler(app: CorruptionApp, predictions: Any = None) -> type[BaseHTTPRequestHandler]:
+    """The site's request handler: the corruption page, and the predictions page of ``predictions`` (a ``PredictionApp``) if given."""
+    from .prediction_app import PAGE as PREDICTIONS_PAGE  # that module imports this one
+
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status: int, body: bytes, kind: str) -> None:
             self.send_response(status)
@@ -239,11 +243,16 @@ def make_handler(app: CorruptionApp) -> type[BaseHTTPRequestHandler]:
                 self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
             elif path == "/api/segment":
                 self._json(app.segment())
+            elif path == "/predictions":
+                self._send(200, PREDICTIONS_PAGE.read_bytes(), "text/html; charset=utf-8")
+            elif path == "/api/run":
+                self._json(predictions.run() if predictions is not None else {"error": NO_RUN})
             else:
                 self._json({"error": "not found"}, 404)
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path.split("?")[0] != "/api/scene":
+            path = self.path.split("?")[0]
+            if path not in ("/api/scene", "/api/predictions"):
                 self._json({"error": "not found"}, 404)
                 return
             try:
@@ -253,7 +262,10 @@ def make_handler(app: CorruptionApp) -> type[BaseHTTPRequestHandler]:
             except ValueError as exc:
                 self._json({"error": f"bad request: {exc}"}, 400)
                 return
-            self._json(app.scene(request))
+            if path == "/api/scene":
+                self._json(app.scene(request))
+            else:
+                self._json(predictions.predictions(request) if predictions is not None else {"error": NO_RUN})
 
         def log_message(self, *args: Any) -> None:  # requests are not logged
             pass
@@ -261,6 +273,6 @@ def make_handler(app: CorruptionApp) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(app: CorruptionApp, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
-    """The page's HTTP server, not yet running: call ``serve_forever()`` on it. Port 0 picks a free port."""
-    return ThreadingHTTPServer((host, port), make_handler(app))
+def serve(app: CorruptionApp, host: str = "127.0.0.1", port: int = 8765, *, predictions: Any = None) -> ThreadingHTTPServer:
+    """The site's HTTP server, not yet running: call ``serve_forever()`` on it. Port 0 picks a free port."""
+    return ThreadingHTTPServer((host, port), make_handler(app, predictions))

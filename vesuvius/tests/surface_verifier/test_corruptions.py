@@ -127,6 +127,35 @@ def test_every_candidate_vertex_completes_a_cell():
         assert cells.any() and not (extension & ~corner).any()
 
 
+def test_an_extension_drawn_anywhere_has_the_current_segment_on_both_sides():
+    valid = torch.ones(21, 21, dtype=torch.bool)
+    starts, both_sides, applied = set(), 0, {"Hinge": 0, "Shift": 0, "Stretch": 0}
+    for seed in range(60):
+        current, extension, (_, values) = draw_extension(valid, seeded(seed), anywhere=True)
+        plain = draw_extension(valid, seeded(seed))
+        # The shape, the side and the width are those drawn without it; only the place differs, and nothing is left out.
+        assert {key: values[key] for key in ("shape", "side", "width", "ragged")} == {key: plain[2][1][key] for key in ("shape", "side", "width", "ragged")}
+        assert values["anywhere"] is True and "anywhere" not in plain[2][1] and plain[2][1]["start"] is None
+        assert torch.equal(current | extension, valid) and not (current & extension).any()
+        assert 4 <= values["start"] <= 17 - values["width"]
+        starts.add(values["start"])
+        along = extension.nonzero()[:, 1 if values["side"] in ("right", "left") else 0]
+        of_current = current.nonzero()[:, 1 if values["side"] in ("right", "left") else 0]
+        both_sides += bool((of_current < along.min()).any() and (of_current > along.max()).any())
+        # A corruption moves extension vertices only (one that cannot be applied to a sample says so, as without ``anywhere``).
+        sample = Sample.from_patch(rolled_sheet(21, 21), current, extension)
+        for change in (Hinge(), Shift(), Stretch()):
+            try:
+                moved = change(sample, seeded(seed))
+            except CannotApply:
+                continue
+            differs = (moved.xyz - sample.xyz).norm(dim=-1) > 1e-4
+            assert differs.any() and not (differs & ~extension).any()
+            applied[type(change).__name__] += 1
+    assert both_sides == 60 and len(starts) >= 8
+    assert applied["Shift"] == 60 and applied["Hinge"] >= 50 and applied["Stretch"] >= 40
+
+
 def test_drawing_a_candidate_is_repeatable_and_covers_every_shape_and_side():
     valid = torch.ones(24, 24, dtype=torch.bool)
     valid[:2] = False
