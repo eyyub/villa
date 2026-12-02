@@ -1,0 +1,4 @@
+disk cache: /home/eyyub/.cache/vesuvius/surface_verifier_training, at most 20 GiB
+blocks of ../local/surface_verifier/blocks: 1800 to train on, 8000 examples a pass, 32 from each block read, 128 mixed; evaluation on 512 and 512 stored examples; image 'cells', 33 layers; device cuda
+disk cache: /home/eyyub/.cache/vesuvius/surface_verifier_training, at most 20 GiB
+blocks of ../local/surface_verifier/blocks: 1800 to train on, 8000 examples a pass, 32 from each block read, 128 mixed; evaluation on 512 and 512 stored examples; image 'cells', 33 layers; device cuda
