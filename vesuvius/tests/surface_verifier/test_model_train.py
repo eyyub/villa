@@ -149,6 +149,29 @@ def test_training_evaluates_on_scrolls_seen_and_on_the_scroll_held_out(tmp_path)
         assert last[name]["candidate"]["count"] > 0 and math.isfinite(last[name]["loss"])
     assert [json.loads(line)["epoch"] for line in (tmp_path / "history.jsonl").read_text().splitlines()] == [1, 2]
 
+    # A run stopped after its second epoch and gone on with gives the network of a run that was not stopped.
+    from vesuvius.surface_verifier.train import epochs_done, load
+
+    def trained(folder, epochs, resume=False):
+        torch.manual_seed(0)
+        model = CandidateNet(3, width=8, features=16)
+        return fit(model, example_loader(datasets["train"], batch_size=4), {"seen": loaders["seen"]}, TrainSettings(epochs=epochs),
+                   out_dir=folder, log=None, resume=resume)
+
+    assert epochs_done(tmp_path / "stopped") == 0
+    trained(tmp_path / "whole", 3)
+    trained(tmp_path / "stopped", 2)
+    assert epochs_done(tmp_path / "stopped") == 2
+    with (tmp_path / "stopped" / "history.jsonl").open("a") as file:  # an epoch whose network was not written is not kept
+        file.write(json.dumps({"epoch": 3, "train_loss": 0.0}) + "\n")
+    history = trained(tmp_path / "stopped", 3, resume=True)
+    assert [record["epoch"] for record in history] == [1, 2, 3] and history[2]["train_loss"] != 0.0
+    assert [json.loads(line)["epoch"] for line in (tmp_path / "stopped" / "history.jsonl").read_text().splitlines()] == [1, 2, 3]
+    whole, stopped = load(tmp_path / "whole" / "model.pt")[0], load(tmp_path / "stopped" / "model.pt")[0]
+    assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(whole.state_dict().values(), stopped.state_dict().values()))
+    with pytest.raises(ValueError, match="network"):
+        fit(CandidateNet(3, width=16, features=16), loaders["train"], {}, TrainSettings(epochs=3), out_dir=tmp_path / "stopped", log=None, resume=True)
+
     # The network written is the network trained.
     again, stored = load(tmp_path / "model.pt")
     assert stored["epoch"] == 2 and stored["config"] == model.config

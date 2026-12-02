@@ -166,6 +166,11 @@ def test_a_block_loader_reads_a_block_once_for_all_its_examples_and_mixes_the_bl
     # A pass that is not a whole number of batches; nothing mixed gives the examples in their order.
     short = BlockLoader(BlockDataset(tmp_path, CELLS, length=10, reuse=4, offsets=OFFSETS), 4, mixed=0)
     assert [len(batch["index"]) for batch in short] == [4, 4, 2]
+    # A loader told that a pass was given goes on with the batches of the next pass: a run that was stopped goes on.
+    whole, later = BlockLoader(same_data, 4, mixed=12, seed=1), BlockLoader(same_data, 4, mixed=12, seed=1)
+    list(whole)
+    later.skip(1)
+    assert [batch["index"].tolist() for batch in later] == [batch["index"].tolist() for batch in whole]
 
 
 def test_an_example_that_does_not_fit_the_stored_scan_is_drawn_again(tmp_path):
@@ -177,6 +182,26 @@ def test_an_example_that_does_not_fit_the_stored_scan_is_drawn_again(tmp_path):
     with pytest.raises(RuntimeError, match="stored"):
         wide[0]
     assert isinstance(StoredScan(np.ones((1, BRICK, BRICK, BRICK), np.uint8), np.array([[0, 0, 0]])).values, np.ndarray)
+
+
+def test_a_block_of_which_no_example_can_be_made_is_left_for_another_block(tmp_path, monkeypatch):
+    import vesuvius.surface_verifier.blocks as module
+
+    store_blocks(stream(), tmp_path, length=3)
+    data = BlockDataset(tmp_path, CELLS, length=6, reuse=2, offsets=OFFSETS)
+    bad, tried = data.place_of(0), []
+
+    def made(patches, renderers, generator, settings, *, blocks):
+        tried.append(data._read[0])
+        if tried[-1] == bad:
+            raise RuntimeError("no example could be made")
+        return make_example(patches, renderers, generator, settings, blocks=blocks)
+
+    monkeypatch.setattr(module, "make_example", made)
+    data.example(0)
+    # One round of attempts on the block, not ``attempts`` rounds: then the block of the next turn.
+    assert tried[0] == bad and tried[-1] != bad and len(tried) == len(set(zip(tried, range(len(tried))))) and tried.count(bad) < data.attempts
+    assert all(a != b or a != bad for a, b in zip(tried, tried[1:])) or tried.count(bad) <= 3
 
 
 def test_a_run_trains_on_stored_blocks_with_either_image_and_is_loaded_back(tmp_path):
@@ -210,6 +235,16 @@ def test_a_run_trains_on_stored_blocks_with_either_image_and_is_loaded_back(tmp_
         model, datasets, about = load_run(out)
         assert datasets["seen"].folder == kept / "seen" and datasets["seen"].described["blocks"] == 3
         assert about["epoch"] == 2 and not model.training and len(datasets["held_out"]) == 4
+        if image == "cells":  # the run goes on to a third epoch, and what it wrote of the first two is kept
+            before = (out / "history.jsonl").read_text()
+            cmd_train(build_parser().parse_args([
+                "train", "--blocks", str(tmp_path / "blocks"), "--image", image, "--layers", "3", "--layer-spacing", "2", "--length", "8",
+                "--evaluation-length", "4", "--reuse", "2", "--out", str(out), "--epochs", "3", "--batch-size", "4", "--workers", "0",
+                "--width", "8", "--device", "cpu", "--resume",
+            ]))
+            after = (out / "history.jsonl").read_text()
+            assert after.startswith(before) and [json.loads(line)["epoch"] for line in after.splitlines()] == [1, 2, 3]
+            assert load_run(out)[2]["epoch"] == 3
         again = BlockDataset(tmp_path / "blocks" / "train", CELLS if image == "cells" else SCALE, length=8, reuse=2, offsets=OFFSETS)
         assert datasets["train"][5]["image"].shape[0] == 3 and datasets["train"].place_of(5) == again.place_of(5)
 

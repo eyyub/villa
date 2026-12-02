@@ -415,6 +415,14 @@ python -m vesuvius.surface_verifier train $DATA $CACHE --stored-evaluation store
   extension at the end of the surface it can score well by finding the end of
   the surface. The evaluation examples of such a run are stored in their own
   folder (`..._anywhere`).
+* **`train --blocks ... --resume`** goes on with the run written in `--out`
+  after its last epoch written, up to `--epochs`; give the other arguments of
+  the run again. `model.pt` holds the network and the optimizer of the last
+  epoch, `history.jsonl` keeps the records of the epochs before, and the
+  training loader goes on with the pass that follows
+  (`BlockLoader.skip`), so a run that was stopped loses only the epoch it was
+  in. `best.pt` stays the network with the lowest loss on `seen` over all the
+  epochs.
 * `candidates_of(cell, candidate)` lists the candidates of a batch (by example,
   then by cell number) and `labels_of(batch)` their labels in that order
   (True: correct).

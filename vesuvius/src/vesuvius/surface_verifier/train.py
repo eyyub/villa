@@ -178,6 +178,12 @@ def load(path: str | Path, device: torch.device | str = "cpu") -> tuple[Candidat
     return model, {name: value for name, value in stored.items() if name != "state"}
 
 
+def epochs_done(out_dir: str | Path) -> int:
+    """The last epoch of which :func:`fit` wrote the network in ``out_dir``; 0 when it wrote none."""
+    path = Path(out_dir) / "model.pt"
+    return int(torch.load(path, map_location="cpu", weights_only=False).get("epoch", 0)) if path.exists() else 0
+
+
 def fit(
     model: CandidateNet,
     train: Iterable[Mapping[str, Any]],
@@ -187,6 +193,7 @@ def fit(
     device: torch.device | str = "cpu",
     out_dir: str | Path | None = None,
     log: Callable[[str], None] | None = print,
+    resume: bool = False,
 ) -> list[dict[str, Any]]:
     """Train ``model`` on the batches of ``train`` and evaluate it on each of ``evaluations``.
 
@@ -196,16 +203,41 @@ def fit(
     ``history.jsonl`` and the network to ``model.pt`` after every epoch, and to
     ``best.pt`` when the loss of the evaluation ``settings.best_on`` is the
     lowest so far.
+
+    With ``resume``, the run written in ``out_dir`` goes on after its last
+    epoch written (see :func:`epochs_done`): ``model`` and the optimizer take
+    the values of its ``model.pt``, and the records of its epochs come first in
+    what is returned. ``train`` must then give the batches of the epoch that
+    follows (:meth:`~.blocks.BlockLoader.skip`). A run that was never written
+    starts at its first epoch.
     """
     torch.manual_seed(settings.seed)
     model.to(device).train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings.lr, weight_decay=settings.weight_decay)
     out_dir = None if out_dir is None else Path(out_dir)
-    if out_dir is not None:
+    history, best, done = [], math.inf, 0
+    if resume:
+        if out_dir is None:
+            raise ValueError("resume needs the out_dir of the run to go on with")
+        done = epochs_done(out_dir)
+    if done:
+        stored = torch.load(out_dir / "model.pt", map_location=device, weights_only=False)
+        if stored["config"] != model.config:
+            raise ValueError(f"the network of {out_dir} is {stored['config']}, not {model.config}")
+        model.load_state_dict(stored["state"])
+        if "optimizer" in stored:  # a file of before the optimizer was written goes on with a new one
+            optimizer.load_state_dict(stored["optimizer"])
+        lines = (out_dir / "history.jsonl").read_text().splitlines()
+        history = [record for record in map(json.loads, lines) if record["epoch"] <= done]  # not an epoch whose network was not written
+        (out_dir / "history.jsonl").write_text("".join(json.dumps(record) + "\n" for record in history))
+        best = min([record[settings.best_on]["loss"] for record in history if settings.best_on in record], default=math.inf)
+        torch.manual_seed(settings.seed + done)
+        if log is not None:
+            log(f"going on after epoch {done} of {out_dir}" + ("" if "optimizer" in stored else " (with a new optimizer)"))
+    elif out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "history.jsonl").write_text("")
-    history, best = [], math.inf
-    for epoch in range(1, settings.epochs + 1):
+    for epoch in range(done + 1, settings.epochs + 1):
         start, total, candidates = time.perf_counter(), 0.0, 0
         for number, batch in enumerate(train, start=1):
             batch = to_device(batch, device)
@@ -236,7 +268,7 @@ def fit(
         if out_dir is not None:
             with (out_dir / "history.jsonl").open("a") as file:
                 file.write(json.dumps(record) + "\n")
-            save(out_dir / "model.pt", model, settings=asdict(settings), epoch=epoch, record=record)
+            save(out_dir / "model.pt", model, settings=asdict(settings), epoch=epoch, record=record, optimizer=optimizer.state_dict())
             if settings.best_on in record and record[settings.best_on]["loss"] < best:
                 best = record[settings.best_on]["loss"]
                 save(out_dir / "best.pt", model, settings=asdict(settings), epoch=epoch, record=record)
@@ -390,6 +422,8 @@ def run(args) -> None:
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     if args.anywhere and not args.blocks:
         raise SystemExit("--anywhere is for runs on stored blocks (--blocks)")
+    if args.resume and not args.blocks:
+        raise SystemExit("--resume is for runs on stored blocks (--blocks)")
     if args.stored:
         _run_stored(args, device)
         return
@@ -503,8 +537,10 @@ def _run_blocks(args, device) -> None:
         workers = min(2, args.workers)
         loaders[name] = example_loader(datasets[name], args.batch_size, num_workers=workers, **({"persistent_workers": False} if workers else {}))
     settings = TrainSettings(epochs=args.epochs, lr=args.lr, evaluate_every=args.evaluate_every, seed=args.seed, log_every=args.log_every)
+    if args.resume:
+        loaders["train"].skip(epochs_done(out))  # the passes of the epochs already written are not given again
     fit(model, loaders["train"], {"seen": loaders["seen"], "held_out": loaders["held_out"]}, settings,
-        device=device, out_dir=out, log=lambda line: print(line, flush=True))
+        device=device, out_dir=out, log=lambda line: print(line, flush=True), resume=args.resume)
     print(f"wrote {out}", flush=True)
 
 

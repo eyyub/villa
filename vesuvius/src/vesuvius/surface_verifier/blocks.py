@@ -263,14 +263,16 @@ class BlockDataset(Dataset):
         """Example ``index`` whole, with the sample it was made from, and the scroll it shows."""
         if index < 0:
             raise IndexError(f"example {index}")
-        for hop in range(4):  # another block, should none of this one's examples fit the stored scan
+        for hop in range(4):  # another block, should no example be made of this one or none fit the stored scan
             block, scan, scroll = self._block(self.place_of(index + hop * self.reuse * len(self.places)))
             for attempt in range(self.attempts):
                 generator = torch.Generator().manual_seed(seed_of(seed_of(self.seed, index), attempt + hop * self.attempts))
                 try:
                     example = make_example([block], [scan], generator, self.settings, blocks=lambda number: (0, block))
                 except RuntimeError:
-                    continue
+                    # Every attempt of make_example failed: a place of which nearly no window can be used (seen: a surface that
+                    # cannot be laid flat). More rounds on it cost minutes for the examples of one block; another block is read.
+                    break
                 if scan.missing == 0:
                     return example, scroll
         raise RuntimeError(f"no example of index {index} fits the scan stored with its blocks")
@@ -322,6 +324,11 @@ class BlockLoader:
 
     def __len__(self) -> int:
         return math.ceil(len(self.dataset) / self.batch_size)
+
+    def skip(self, passes: int) -> None:
+        """Go on with the pass that follows ``passes`` passes, as if they had been given: for a run that goes on after it was stopped."""
+        self.passes = int(passes)
+        self._loader.batch_sampler.next = self.passes * len(self.dataset)
 
     def __iter__(self):
         generator = torch.Generator().manual_seed(seed_of(self.seed, self.passes))

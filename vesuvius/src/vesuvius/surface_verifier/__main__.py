@@ -347,6 +347,9 @@ def build_parser() -> HyphenUnderscoreParser:
     p.add_argument("--every_square", action="store_true",
                    help="no candidates: the network sees the slab and where there is a surface only, gives a probability for every "
                         "square with a surface, and the loss is over all of them (a corrupted square is wrong, every other one correct)")
+    p.add_argument("--resume", action="store_true",
+                   help="with --blocks: go on with the run written in --out after its last epoch written, up to --epochs "
+                        "(the other arguments must be those of the run)")
     p.add_argument("--anywhere", action="store_true",
                    help="with --blocks: the extension is drawn anywhere in the block, with the current segment on both sides of it, "
                         "and not at the end of the surface")
